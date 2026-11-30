@@ -245,7 +245,14 @@ fn node_on_job(dag_id: u32, node_id: u32, job: u64) -> bool {
 /// `now`: every slot of the job it is on has passed (the end of the last
 /// segment it is active in, `release + offset + d`) and it has not finished
 /// that job. Such a node runs only in time no DAG is entitled to (no-DAG
-/// slots). False when the job's release is not known yet.
+/// slots). False when the job's release cannot be known.
+///
+/// Before the source has recorded any release, job `k` is taken to be
+/// released at `release_origin::t0() + k * period` (the offline table's
+/// release origin, which `interval_at` also starts from). Without this, a
+/// source that missed its job-0 slot was never overrun, so it never ran,
+/// so it never recorded a release: the DAG stopped for good (2026-11-30,
+/// `dagfluid_node`, 726 DAGs over 227 trials).
 fn node_overrun(dag_id: u32, node_id: u32, now: awkernel_lib::time::Instant) -> bool {
     let Some(entry) = crate::dag_sched::node_table::node(dag_id, node_id) else {
         return false;
@@ -253,8 +260,16 @@ fn node_overrun(dag_id: u32, node_id: u32, now: awkernel_lib::time::Instant) -> 
     let Some(ring) = crate::dag_sched::job_table::job_ring(dag_id) else {
         return false;
     };
-    let Ok(Some(latest)) = ring.latest() else {
-        return false;
+    let latest = match ring.latest() {
+        Ok(Some(latest)) => latest,
+        Ok(None) => match crate::dag_sched::release_origin::t0() {
+            Some(t0) => crate::dag_sched::job_table::ActiveJob {
+                job: 0,
+                release: t0,
+            },
+            None => return false,
+        },
+        Err(_) => return false,
     };
     let template = ring.template();
     let Some(last_end) = template

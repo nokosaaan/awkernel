@@ -217,18 +217,29 @@ fn is_virtualized() -> bool {
 pub(super) unsafe fn init() {
     use alloc::boxed::Box;
 
-    // This CPU's own idle-wakeup deadman: whenever it fires, just re-request
-    // another `wakeup_interval()` out. Registered once per boot; the timer
-    // IRQ handler below dispatches to whichever `TimerRequestId`(s) are
-    // actually due via the shared multiplexer, not directly to this
-    // callback.
+    // This CPU's own idle-wakeup deadman: whenever it fires while the CPU is
+    // still asleep, re-request another `wakeup_interval()` out. Registered
+    // once per boot; the timer IRQ handler below dispatches to whichever
+    // `TimerRequestId`(s) are actually due via the shared multiplexer, not
+    // directly to this callback.
+    //
+    // Only while asleep: a worker sleeps with `sleep(None)`, which does not
+    // cancel this request when it wakes up, so re-arming unconditionally kept
+    // a timer interrupt every `wakeup_interval()` (100 us on hardware) going
+    // on every worker for good -- including while it ran tasks, which made
+    // the calibrated busy loop about 11% slower (2026-11-30, real machine).
+    // `reset_wakeup_timer` arms it again whenever an interrupt handler runs
+    // while the CPU sleeps.
     crate::timer::register_timer_callback(
         crate::timer::TimerRequestId::IdleWakeup,
         Box::new(|| {
-            crate::timer::request_at(
-                crate::timer::TimerRequestId::IdleWakeup,
-                crate::time::Instant::now() + wakeup_interval(),
-            );
+            let state = CPU_SLEEP_TAG[super::cpu_id()].load(Ordering::Relaxed);
+            if state == SleepTag::Waiting as u32 || state == SleepTag::Waking as u32 {
+                crate::timer::request_at(
+                    crate::timer::TimerRequestId::IdleWakeup,
+                    crate::time::Instant::now() + wakeup_interval(),
+                );
+            }
         }),
     );
 

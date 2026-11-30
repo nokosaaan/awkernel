@@ -1,6 +1,6 @@
 use array_macro::array;
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -228,6 +228,30 @@ static FIRING: [AtomicBool; NUM_MAX_CPU] = array![_ => AtomicBool::new(false); N
 /// [`handle_timer_fire_once`] again.
 static REFIRE: [AtomicBool; NUM_MAX_CPU] = array![_ => AtomicBool::new(false); NUM_MAX_CPU];
 
+/// Per CPU: how many times the timer IRQ handler ran ([`handle_timer_fire`]).
+/// Read by the trace (`awkernel_async_lib::task::trace`) to report the
+/// timer interrupts during a trace window; only ever counts up.
+static IRQ_COUNT: [AtomicUsize; NUM_MAX_CPU] = array![_ => AtomicUsize::new(0); NUM_MAX_CPU];
+
+/// Per CPU, per [`TimerRequestId`]: how many times that request fired.
+static FIRE_COUNT: [[AtomicUsize; NUM_TIMER_REQUESTS]; NUM_MAX_CPU] =
+    array![_ => [const { AtomicUsize::new(0) }; NUM_TIMER_REQUESTS]; NUM_MAX_CPU];
+
+/// `cpu`'s counters so far: (timer IRQs, `IdleWakeup` fires, `DpSwitch` fires).
+pub fn fire_counts(cpu: usize) -> (usize, usize, usize) {
+    let Some(irq) = IRQ_COUNT.get(cpu) else {
+        return (0, 0, 0);
+    };
+    let Some(fires) = FIRE_COUNT.get(cpu) else {
+        return (0, 0, 0);
+    };
+    (
+        irq.load(Ordering::Relaxed),
+        fires[TimerRequestId::IdleWakeup.index()].load(Ordering::Relaxed),
+        fires[TimerRequestId::DpSwitch.index()].load(Ordering::Relaxed),
+    )
+}
+
 /// Arm the physical timer for `deadline`, then immediately recheck whether
 /// it has already passed -- the risk `fully_one_shot_timer` trades periodic
 /// mode's lost-edge safety net away for (see this module's own doc). If so,
@@ -336,6 +360,9 @@ pub fn cancel(id: TimerRequestId) {
 /// so the two never run nested.
 pub fn handle_timer_fire() {
     let cpu = crate::cpu::cpu_id();
+    if let Some(count) = IRQ_COUNT.get(cpu) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
     if FIRING[cpu].load(Ordering::Relaxed) {
         REFIRE[cpu].store(true, Ordering::Relaxed);
     } else {
@@ -363,6 +390,9 @@ fn handle_timer_fire_once(cpu: usize) {
         // `request_at`/`cancel` itself (e.g. to re-arm), which would
         // deadlock against a still-held `TIMER_REQUESTS[cpu]` lock.
         if fired {
+            if let Some(count) = FIRE_COUNT.get(cpu).and_then(|c| c.get(id.index())) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
             invoke_callback(id);
         }
     }

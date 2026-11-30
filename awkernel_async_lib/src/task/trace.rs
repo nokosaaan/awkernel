@@ -312,6 +312,23 @@ pub(crate) fn record(task_id: u32, kind: u8, period_index: Option<u32>) {
     }
 }
 
+/// Per CPU: `awkernel_lib::timer::fire_counts` at `start()` / `stop()`
+/// (timer IRQs, `IdleWakeup` fires, `DpSwitch` fires), so the dump can
+/// report the timer interrupts inside the trace window (`TRACE_TIMER`).
+static TIMER_AT_START: [[AtomicUsize; 3]; NUM_MAX_CPU] =
+    array![_ => [const { AtomicUsize::new(0) }; 3]; NUM_MAX_CPU];
+static TIMER_AT_STOP: [[AtomicUsize; 3]; NUM_MAX_CPU] =
+    array![_ => [const { AtomicUsize::new(0) }; 3]; NUM_MAX_CPU];
+
+fn snapshot_timer_counts(to: &[[AtomicUsize; 3]; NUM_MAX_CPU]) {
+    for (cpu_id, slot) in to.iter().enumerate().take(awkernel_lib::cpu::num_cpu()) {
+        let (irq, idle, dpsw) = awkernel_lib::timer::fire_counts(cpu_id);
+        for (dst, v) in slot.iter().zip([irq, idle, dpsw]) {
+            dst.store(v, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Allocate buffers (first call only), reset indices, take the start
 /// calibration point, and enable recording.
 pub fn start() {
@@ -384,6 +401,7 @@ pub fn start() {
 
     // Buffers must be visible before any CPU starts recording.
     awkernel_lib::busy_work::record_rates(true);
+    snapshot_timer_counts(&TIMER_AT_START);
     ENABLED.store(true, Ordering::Release);
 }
 
@@ -393,6 +411,7 @@ pub fn stop() {
         return;
     }
     awkernel_lib::busy_work::record_rates(false);
+    snapshot_timer_counts(&TIMER_AT_STOP);
 
     CAL_END_TSC.store(awkernel_lib::delay::cpu_counter(), Ordering::Relaxed);
     CAL_END_US.store(awkernel_lib::delay::uptime(), Ordering::Relaxed);
@@ -702,6 +721,27 @@ pub fn dump_to_console() {
         let per_ms = awkernel_lib::busy_work::iters_per_ms(cpu_id)
             .map_or_else(|| "-".into(), |v| format!("{v}"));
         console::print(&format!("TRACE_BUSY_SHORT,{cpu_id},{per_ms},{buckets}\r\n"));
+    }
+
+    // TRACE_TIMER,<cpu>,<timer IRQs>,<IdleWakeup fires>,<DpSwitch fires>
+    // Timer interrupts on each CPU during the trace window. A worker that
+    // runs tasks should see few IdleWakeup fires (it is only re-armed while
+    // the CPU sleeps); one every `wakeup_interval()` means the idle deadman
+    // keeps interrupting running tasks.
+    for cpu_id in 0..awkernel_lib::cpu::num_cpu() {
+        let (Some(a), Some(b)) = (TIMER_AT_START.get(cpu_id), TIMER_AT_STOP.get(cpu_id)) else {
+            continue;
+        };
+        let d = |i: usize| {
+            b[i].load(Ordering::Relaxed)
+                .wrapping_sub(a[i].load(Ordering::Relaxed))
+        };
+        console::print(&format!(
+            "TRACE_TIMER,{cpu_id},{},{},{}\r\n",
+            d(0),
+            d(1),
+            d(2)
+        ));
     }
 
     console::print("TRACE_END\r\n");
