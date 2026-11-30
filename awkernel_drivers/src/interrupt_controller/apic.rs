@@ -584,15 +584,17 @@ impl awkernel_lib::timer::Timer for TimerXapic {
         let ns = dur.as_nanos();
 
         let initial_count = (self.clock_per_ms as u128) * ns / 1_000_000;
+        // Writing 0 to the initial-count register stops the timer (Intel SDM
+        // Vol. 3A 11.5.4, both one-shot and periodic mode), so a deadline
+        // less than one timer tick ahead would never fire: `arm_and_recheck`
+        // only fires deadlines that have already passed by the time it
+        // checks. Round it up to one tick instead. Stopping the timer is
+        // `disable()`'s job, not a zero count's.
         let initial_count = if initial_count > 0xFFFF_FFFF {
             0xFFFF_FFFF
         } else {
-            initial_count as u32
+            (initial_count as u32).max(1)
         };
-
-        if initial_count == 0 {
-            log::warn!("TimerXapic::reset(): initial_count is 0");
-        }
 
         // See `awkernel_lib::timer`'s own doc for why periodic mode is the
         // default (a safety net against a lost edge-triggered interrupt) and
@@ -627,15 +629,17 @@ impl awkernel_lib::timer::Timer for TimerX2apic {
         let ns = dur.as_nanos();
 
         let initial_count = (self.clock_per_ms as u128) * ns / 1_000_000;
+        // Writing 0 to the initial-count register stops the timer (Intel SDM
+        // Vol. 3A 11.5.4, both one-shot and periodic mode), so a deadline
+        // less than one timer tick ahead would never fire: `arm_and_recheck`
+        // only fires deadlines that have already passed by the time it
+        // checks. Round it up to one tick instead. Stopping the timer is
+        // `disable()`'s job, not a zero count's.
         let initial_count = if initial_count > 0xFFFF_FFFF {
             0xFFFF_FFFF
         } else {
-            initial_count as u64
+            (initial_count as u64).max(1)
         };
-
-        if initial_count == 0 {
-            log::warn!("TimerX2apic::reset(): initial_count is 0");
-        }
 
         #[cfg(feature = "fully_one_shot_timer")]
         let lvt_mode: u64 = 0; // mode bits 00 = one-shot (no periodic bit).

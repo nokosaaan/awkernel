@@ -432,9 +432,14 @@ def stage_group(dags_dir, dag_names, staging_dir):
 # time (the `rd_gen_cpu_time` userland feature), so the work follows it.
 EXEC_MODE_FEATURES = {"busy_work": None, "cpu_time": "rd_gen_cpu_time"}
 
+# The x86 LAPIC timer runs in periodic mode by default (a safety net against
+# a lost edge-triggered interrupt, see `awkernel_lib::timer`); the
+# `fully_one_shot_timer` userland feature arms it in true one-shot mode.
+ONE_SHOT_TIMER_FEATURE = "fully_one_shot_timer"
+
 
 def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_disable=True, fix_freq=True,
-              fluid_pool_cpus=None, exec_mode="busy_work"):
+              fluid_pool_cpus=None, exec_mode="busy_work", one_shot_timer=False):
     make_args = ["make", "x86_64", "RELEASE=1"]
     features = []
     algo_feature = ALGO_FEATURES[algorithm]
@@ -451,6 +456,8 @@ def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_dis
         features.append("fix_freq")
     if EXEC_MODE_FEATURES[exec_mode]:
         features.append(EXEC_MODE_FEATURES[exec_mode])
+    if one_shot_timer:
+        features.append(ONE_SHOT_TIMER_FEATURE)
     if features:
         make_args.append(f"EXTRA_FEATURES=--features {','.join(features)}")
     env = {**os.environ, "RD_GEN_DAGS_DIR": str(staging_dir)}
@@ -616,12 +623,12 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
     record's primary key)."""
     trial_id = next_trial_id(state)
     print(f"--- trial {batch_id} (algorithm={algorithm}, smt_disable={args.smt_disable}, fix_freq={args.fix_freq}, "
-          f"exec_mode={args.exec_mode}) ---")
+          f"exec_mode={args.exec_mode}, timer={'one-shot' if args.one_shot_timer else 'periodic'}) ---")
 
     fluid_pool_cpus = resolve_fluid_pool_cpus(args, algorithm, trial_record)
     run_build(
         args.awkernel_dir, args.staging_dir, args.dry_run, algorithm, args.smt_disable, args.fix_freq,
-        fluid_pool_cpus, args.exec_mode,
+        fluid_pool_cpus, args.exec_mode, args.one_shot_timer,
     )
 
     log_path = args.log_dir / f"{args.log_prefix}{batch_id}_{algorithm}.log"
@@ -653,6 +660,7 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
         "smt_disable": args.smt_disable,
         "fix_freq": args.fix_freq,
         "exec_mode": args.exec_mode,
+        "timer_mode": "one-shot" if args.one_shot_timer else "periodic",
         "fluid_pool_cpus": fluid_pool_cpus,
         **selection_info,
         # This algorithm's own offline verdict for the staged set (the
@@ -819,6 +827,10 @@ def parse_args():
                         "amount of work, so the time follows the core's speed; cpu_time runs until the node "
                         "has been on a CPU for its specified time (adds the rd_gen_cpu_time feature). "
                         "cpu_time trials go to real_machine_cpu_time/ by default so the two never mix")
+    p.add_argument("--one-shot-timer", action="store_true",
+                   help="build with the fully_one_shot_timer feature: arm the x86 LAPIC timer in one-shot mode "
+                        "instead of the default periodic mode. These trials go to real_machine*_oneshot/ by "
+                        "default so they never mix with periodic ones")
     p.add_argument("--dry-run", action="store_true", help="print planned actions without touching the network/build/serial port")
     args = p.parse_args()
     args.smt_disable = not args.no_smt_disable
@@ -826,8 +838,11 @@ def parse_args():
     if args.trials_jsonl is not None:
         apply_manifest_config(p, args)
     if args.log_dir is None:
-        # One directory per execution mode, so analyze_trials.py never mixes them.
+        # One directory per execution mode and timer mode, so analyze_trials.py
+        # never mixes them.
         suffix = "" if args.exec_mode == "busy_work" else f"_{args.exec_mode}"
+        if args.one_shot_timer:
+            suffix += "_oneshot"
         if args.trials_jsonl is not None:
             args.log_dir = args.trials_jsonl.expanduser().resolve().parent / f"real_machine{suffix}"
         else:
