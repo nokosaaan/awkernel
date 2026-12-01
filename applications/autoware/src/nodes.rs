@@ -166,6 +166,35 @@ static SCAN_GEN_TIME_US: AtomicU32 = AtomicU32::new(0);
 static NDT_EXE_TIME_US: AtomicU32 = AtomicU32::new(0);
 /// Input age [us] (consumer time minus sensor stamp) at the EKF and at the controller.
 static EKF_TWIST_AGE_US: AtomicU32 = AtomicU32::new(0);
+/// (output stamp, uptime the EKF predicted to) of the last few EKF runs. The output stamp is the
+/// newest twist's (kept for the input-age metrics), but the state is predicted to the EKF's own
+/// time, ~one input period later; the odometry export reports the latter, as upstream stamps
+/// `kinematic_state` with its timer's time. A small ring, since the export may read an odometry
+/// one or two EKF runs older than the newest (multi-DAG). Bounded, no allocation.
+static EKF_PREDICT_TIMES: Mutex<([(u64, u64); EKF_PREDICT_TIMES_LEN], usize)> =
+    Mutex::new(([(0, 0); EKF_PREDICT_TIMES_LEN], 0));
+const EKF_PREDICT_TIMES_LEN: usize = 8;
+
+fn record_ekf_predict_time(stamp: u64, predicted_to: u64) {
+    let mut node = MCSNode::new();
+    let mut ring = EKF_PREDICT_TIMES.lock(&mut node);
+    let (entries, next) = &mut *ring;
+    if let Some(slot) = entries.get_mut(*next) {
+        *slot = (stamp, predicted_to);
+    }
+    *next = (*next + 1) % EKF_PREDICT_TIMES_LEN;
+}
+
+/// The uptime the EKF predicted the odometry stamped `stamp` to; the stamp itself if unknown.
+fn ekf_predict_time(stamp: u64) -> u64 {
+    let mut node = MCSNode::new();
+    let ring = EKF_PREDICT_TIMES.lock(&mut node);
+    ring.0
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == stamp)
+        .map_or(stamp, |(_, t)| *t)
+}
 static CONTROL_INPUT_AGE_US: AtomicU32 = AtomicU32::new(0);
 
 static DAG_START: Mutex<Option<Instant>> = Mutex::new(None);
@@ -653,6 +682,7 @@ pub fn ekf_localizer(
         EKF_TWIST_AGE_US.store(age_us(t.header.timestamp), Ordering::Relaxed);
     }
 
+    record_ekf_predict_time(stamp, current_time);
     let ekf_pose = ekf.get_current_pose(false, current_time);
     let ekf_twist = ekf.get_current_twist(current_time);
     EKFOdometry {
@@ -1007,7 +1037,7 @@ fn odometry_json(ekf_odom: &EKFOdometry) -> String {
         r#"{{"header":{{"frame_id":"{}","timestamp":{},"ros_stamp_ns":{}}},"child_frame_id":"{}","pose":{{"pose":{{"position":{{"x":{:.6},"y":{:.6},"z":{:.6}}},"orientation":{{"x":{:.6},"y":{:.6},"z":{:.6},"w":{:.6}}}}},"covariance":[{}]}},"twist":{{"twist":{{"linear":{{"x":{:.6},"y":{:.6},"z":{:.6}}},"angular":{{"x":{:.6},"y":{:.6},"z":{:.6}}}}},"covariance":[{}]}}}}"#,
         ekf_odom.header.frame_id,
         ekf_odom.header.timestamp,
-        ros_stamp_ns(ekf_odom.header.timestamp),
+        ros_stamp_ns(ekf_predict_time(ekf_odom.header.timestamp)),
         ekf_odom.child_frame_id,
         ekf_odom.pose.pose.position.x,
         ekf_odom.pose.pose.position.y,
