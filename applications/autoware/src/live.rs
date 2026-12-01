@@ -10,22 +10,27 @@
 //! | `pose` | `pose_with_covariance.csv` |
 //! | `trig` | `mrm_trigger.csv` |
 //! | `gate` | `gate_events.csv` |
+//! | `traj` | one trajectory point: `stamp_sec,stamp_nsec,index,count,x,y,z,qx,qy,qz,qw,v` |
 //!
 //! Every input is restamped on arrival with the Awkernel uptime (the host's ROS clock is not
 //! shared), so input ages measured downstream include the host -> guest network.
 //!
-//! Only the route (`TRAJECTORY_CSV_PATH`) is embedded at build time.
+//! `traj` is the Main ECU planning output (`/planning/trajectory`, the fixed route republished
+//! by run_a_scenario.py), split into one row per point because a whole trajectory does not fit
+//! the receive buffer. A trajectory is complete when all `count` points of one stamp arrived in
+//! order; a partial one (lost datagram) is dropped. The route embedded at build time
+//! (`TRAJECTORY_CSV_PATH`) is followed until the first complete one arrives.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use ekf_localizer::{PoseWithCovariance, PoseWithCovarianceStamped};
 use imu_driver::ImuCsvRow;
-use localization_types::{ConstantJerkDecelerationTrigger, Instant};
+use localization_types::{ConstantJerkDecelerationTrigger, Instant, TrajectoryPoint};
 use vehicle_velocity_converter::VelocityCsvRow;
 
-use crate::awsim_rows::{gate_row, load_trajectory, pose_row, trigger_row};
+use crate::awsim_rows::{gate_row, load_trajectory, pose_row, trajectory_point_row, trigger_row};
 use crate::nodes::GateInput;
 use crate::shared::Latest;
 use crate::{
@@ -41,10 +46,16 @@ static VELOCITY: Latest<(VelocityCsvRow, u64)> = Latest::new();
 static POSE: Mutex<Option<PoseWithCovarianceStamped>> = Mutex::new(None);
 static TRIGGER: Latest<ConstantJerkDecelerationTrigger> = Latest::new();
 static GATE: Latest<GateInput> = Latest::new();
+/// The newest complete trajectory not yet taken by the follower.
+static TRAJECTORY: Mutex<Option<Arc<Vec<TrajectoryPoint>>>> = Mutex::new(None);
+/// The trajectory being assembled: (stamp, count, points so far).
+static TRAJECTORY_PARTIAL: Mutex<Option<(u64, usize, Vec<TrajectoryPoint>)>> = Mutex::new(None);
+static TRAJECTORIES_COMPLETE: AtomicU32 = AtomicU32::new(0);
+static TRAJECTORIES_DROPPED: AtomicU32 = AtomicU32::new(0);
 
-static RECEIVED: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+static RECEIVED: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 static MALFORMED: AtomicU32 = AtomicU32::new(0);
-const KINDS: [&str; 5] = ["imu", "vel", "pose", "trig", "gate"];
+const KINDS: [&str; 6] = ["imu", "vel", "pose", "trig", "gate", "traj"];
 
 /// Set the followed route (the only embedded input).
 pub fn load() -> Result<(), &'static str> {
@@ -73,6 +84,65 @@ pub fn next_pose() -> Option<PoseWithCovarianceStamped> {
     let mut node = MCSNode::new();
     let pose = POSE.lock(&mut node).take();
     pose
+}
+
+/// The newest complete trajectory received since the previous call.
+pub fn next_trajectory() -> Option<Arc<Vec<TrajectoryPoint>>> {
+    let mut node = MCSNode::new();
+    let trajectory = TRAJECTORY.lock(&mut node).take();
+    trajectory
+}
+
+/// (complete, dropped partial) trajectories so far.
+pub fn trajectory_counts() -> (u32, u32) {
+    (
+        TRAJECTORIES_COMPLETE.load(Ordering::Relaxed),
+        TRAJECTORIES_DROPPED.load(Ordering::Relaxed),
+    )
+}
+
+/// Add one point; publish the trajectory when its last point arrives.
+fn add_trajectory_point(stamp: u64, index: usize, count: usize, point: TrajectoryPoint) {
+    if count == 0 || count > trajectory_follower::MAX_TRAJECTORY_POINTS {
+        TRAJECTORIES_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let complete = {
+        let mut node = MCSNode::new();
+        let mut partial = TRAJECTORY_PARTIAL.lock(&mut node);
+        if index == 0 {
+            if partial.is_some() {
+                TRAJECTORIES_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut points = Vec::with_capacity(count);
+            points.push(point);
+            *partial = Some((stamp, count, points));
+        } else {
+            let in_order = matches!(
+                partial.as_ref(),
+                Some((s, c, points)) if *s == stamp && *c == count && points.len() == index
+            );
+            match (in_order, partial.as_mut()) {
+                (true, Some((_, _, points))) => points.push(point),
+                _ => {
+                    // Count the broken trajectory once; its remaining points are ignored.
+                    if partial.take().is_some() {
+                        TRAJECTORIES_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
+        }
+        match partial.as_ref() {
+            Some((_, c, points)) if points.len() == *c => partial.take().map(|(_, _, points)| points),
+            _ => None,
+        }
+    };
+    if let Some(points) = complete {
+        TRAJECTORIES_COMPLETE.fetch_add(1, Ordering::Relaxed);
+        let mut node = MCSNode::new();
+        *TRAJECTORY.lock(&mut node) = Some(Arc::new(points));
+    }
 }
 
 /// The newest trigger message (off until the first one arrives).
@@ -150,8 +220,9 @@ async fn receiver_task() {
 
 fn log_counts(packets: u64) {
     let counts: Vec<u32> = RECEIVED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let (complete, dropped) = trajectory_counts();
     log::info!(
-        "live: {} packets; {}={} {}={} {}={} {}={} {}={} malformed={}",
+        "live: {} packets; {}={} {}={} {}={} {}={} {}={} {}={} (trajectories complete={} dropped={}) malformed={}",
         packets,
         KINDS[0],
         counts[0],
@@ -163,6 +234,10 @@ fn log_counts(packets: u64) {
         counts[3],
         KINDS[4],
         counts[4],
+        KINDS[5],
+        counts[5],
+        complete,
+        dropped,
         MALFORMED.load(Ordering::Relaxed)
     );
 }
@@ -202,7 +277,11 @@ fn handle_line(line: &str, arrival: u64) -> Result<(), &'static str> {
                 target_jerk,
             });
         }
-        _ => GATE.set(gate_row(&fields)?.1),
+        4 => GATE.set(gate_row(&fields)?.1),
+        _ => {
+            let (stamp, index, count, point) = trajectory_point_row(&fields)?;
+            add_trajectory_point(stamp, index, count, point);
+        }
     }
     RECEIVED[index].fetch_add(1, Ordering::Relaxed);
     Ok(())

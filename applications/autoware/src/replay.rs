@@ -206,6 +206,12 @@ pub fn next_pose() -> Option<PoseWithCovarianceStamped> {
     })
 }
 
+/// No trajectory stream in replay: the recorded route is set once at load and held, which is
+/// what the follower does after a trajectory cut anyway.
+pub fn next_trajectory() -> Option<alloc::sync::Arc<Vec<localization_types::TrajectoryPoint>>> {
+    None
+}
+
 /// The recorded MRM trigger state at the current replay time (off before the first row).
 pub fn trigger_state() -> ConstantJerkDecelerationTrigger {
     let mut node = MCSNode::new();

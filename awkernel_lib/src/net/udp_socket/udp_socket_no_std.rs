@@ -75,14 +75,16 @@ impl super::SockUdp for UdpSocket {
         };
         let port = udp_port.port();
 
-        // Create a UDP socket.
+        // Create a UDP socket. A packet buffer holds at most one datagram per metadata slot,
+        // whatever its byte size, so two slots dropped the third datagram of any burst even with
+        // 64 KiB free. Give one slot per `DATAGRAM_SLOT_BYTES` of payload.
         use smoltcp::socket::udp;
         let udp_rx_buffer = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY, udp::PacketMetadata::EMPTY],
+            vec![udp::PacketMetadata::EMPTY; metadata_slots(rx_buffer_size)],
             vec![0; rx_buffer_size],
         );
         let udp_tx_buffer = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY, udp::PacketMetadata::EMPTY],
+            vec![udp::PacketMetadata::EMPTY; metadata_slots(tx_buffer_size)],
             vec![0; tx_buffer_size],
         );
 
@@ -341,4 +343,16 @@ impl Drop for UdpSocket {
 
         // `self.udp_port` (UdpPort) frees the port via its Drop impl.
     }
+}
+
+/// Payload bytes per packet metadata slot: datagrams averaging this size fill the byte buffer
+/// and the slots at the same time.
+const DATAGRAM_SLOT_BYTES: usize = 256;
+/// Bounds on the slot count (smoltcp needs at least one; 1024 slots cost ~32 KiB).
+const MIN_DATAGRAM_SLOTS: usize = 2;
+const MAX_DATAGRAM_SLOTS: usize = 1024;
+
+/// Number of packet metadata slots for a UDP buffer of `buffer_size` bytes.
+fn metadata_slots(buffer_size: usize) -> usize {
+    (buffer_size / DATAGRAM_SLOT_BYTES).clamp(MIN_DATAGRAM_SLOTS, MAX_DATAGRAM_SLOTS)
 }

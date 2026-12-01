@@ -175,6 +175,10 @@ static DAG_START: Mutex<Option<Instant>> = Mutex::new(None);
 /// error is measured against, as in the MRM v0.7 evaluation.
 static REFERENCE_POSE: Latest<Pose> = Latest::new();
 static RELAY_CUT_POSES: AtomicU32 = AtomicU32::new(0);
+/// Trajectories that reached topic_relay_controller_trajectory while it was cut.
+static RELAY_CUT_TRAJECTORIES: AtomicU32 = AtomicU32::new(0);
+/// Trajectories the follower switched to (the embedded route counts as none).
+static TRAJECTORIES_APPLIED: AtomicU32 = AtomicU32::new(0);
 static MRM_STARTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Newest stamps already fused by the EKF; repeated samples (replay ticks without a new row)
 /// are skipped so that a measurement is never fused twice.
@@ -709,6 +713,21 @@ pub fn stop_filter(odom: &EKFOdometry) -> KinematicState {
 /// ready" and publishes nothing. Here the EKF node runs every period regardless (its output is a
 /// DAG edge), so the follower checks the EKF state instead.
 pub fn trajectory_follower(ks: &KinematicState) -> Option<Control> {
+    // `~/input/trajectory` is a polling subscription upstream (InterProcessPollingSubscriber,
+    // Latest policy): take the newest trajectory each timer tick and keep the previous one when
+    // nothing new came, which is also what happens after the relay cut.
+    #[cfg(awsim_input)]
+    if let Some(trajectory) = trajectory_relay(crate::input::next_trajectory()) {
+        if trajectory_follower::set_trajectory(&trajectory) {
+            TRAJECTORIES_APPLIED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            log::warn!(
+                "trajectory of {} points not applied (max {})",
+                trajectory.len(),
+                trajectory_follower::MAX_TRAJECTORY_POINTS
+            );
+        }
+    }
     if !ekf_initialized() {
         return None;
     }
@@ -777,6 +796,25 @@ pub fn pose_relay(pose: Option<PoseWithCovarianceStamped>) -> Option<PoseWithCov
         return None;
     }
     pose
+}
+
+/// topic_relay_controller for the trajectory (Main ECU planning -> MRM side,
+/// `/to_mrm/planning/scenario_planning/trajectory`). MRM構成説明資料 p.31: on the Sub ECU in-lane
+/// stop, Main ECU stops sending both pose_with_covariance and the trajectory, so the follower
+/// keeps the last trajectory it received. Upstream this is its own node between the bridge and
+/// the follower; here it is applied where the follower polls its input (no DAG edge carries a
+/// trajectory), as the MRM trigger is read inside the controller in `wiring_multi`.
+#[cfg(awsim_input)]
+pub fn trajectory_relay(
+    trajectory: Option<alloc::sync::Arc<Vec<localization_types::TrajectoryPoint>>>,
+) -> Option<alloc::sync::Arc<Vec<localization_types::TrajectoryPoint>>> {
+    if mrm_active() {
+        if trajectory.is_some() {
+            RELAY_CUT_TRAJECTORIES.fetch_add(1, Ordering::Relaxed);
+        }
+        return None;
+    }
+    trajectory
 }
 
 /// AWSIM pose source: the Main ECU NDT output (recorded or received), in place of the synthetic
@@ -1020,7 +1058,7 @@ fn log_pipeline(
         )
     });
     log::info!(
-        "[pipeline:{}] t={}ms truth=({:.3},{:.3},{:.4}) scan_us={} ndt(iter={},nvtl={:.3},conv={},pub={},skip={},us={}) ekf=({:.3},{:.3},{:.4}) err=({:.3},{:.3}) age_us(twist->ekf={},sensor->ctrl={}) cmd(v={:.3},a={:.3},j={:.3},steer={:.4}) gear={} hazard={} turn={} engaged={} paused={} mrm={} mrm_s={:.2} relay_cut={} ref_err={:.3} drops(twist,pose)={:?}",
+        "[pipeline:{}] t={}ms truth=({:.3},{:.3},{:.4}) scan_us={} ndt(iter={},nvtl={:.3},conv={},pub={},skip={},us={}) ekf=({:.3},{:.3},{:.4}) err=({:.3},{:.3}) age_us(twist->ekf={},sensor->ctrl={}) cmd(v={:.3},a={:.3},j={:.3},steer={:.4}) gear={} hazard={} turn={} engaged={} paused={} mrm={} mrm_s={:.2} relay_cut={} ref_err={:.3} drops(twist,pose)={:?} traj(applied={},relay_cut={})",
         mode,
         get_awkernel_uptime_timestamp() / 1_000_000,
         tx,
@@ -1054,5 +1092,7 @@ fn log_pipeline(
         RELAY_CUT_POSES.load(Ordering::Relaxed),
         dr_ref_err,
         queue_drops,
+        TRAJECTORIES_APPLIED.load(Ordering::Relaxed),
+        RELAY_CUT_TRAJECTORIES.load(Ordering::Relaxed),
     );
 }

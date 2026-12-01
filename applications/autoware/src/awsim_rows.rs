@@ -68,6 +68,32 @@ pub(crate) fn gate_row(f: &[&str]) -> Result<(u64, GateInput), &'static str> {
     ))
 }
 
+/// One point of a live trajectory (`awsim_bridge.py --feed`, one row per point):
+/// `timestamp_sec,timestamp_nanosec,index,count,x,y,z,qx,qy,qz,qw,longitudinal_velocity_mps`.
+/// Returns (stamp, index, count, point).
+#[cfg(feature = "live")]
+pub(crate) fn trajectory_point_row(
+    f: &[&str],
+) -> Result<(u64, usize, usize, TrajectoryPoint), &'static str> {
+    let index = field(f, 2)?.parse::<usize>().map_err(|_| "bad trajectory index")?;
+    let count = field(f, 3)?.parse::<usize>().map_err(|_| "bad trajectory count")?;
+    Ok((
+        stamp_at(f)?,
+        index,
+        count,
+        TrajectoryPoint::new(
+            f64_at(f, 4)?,
+            f64_at(f, 5)?,
+            f64_at(f, 6)?,
+            f64_at(f, 10)?, // qw
+            f64_at(f, 7)?,  // qx
+            f64_at(f, 8)?,  // qy
+            f64_at(f, 9)?,  // qz
+            f64_at(f, 11)?,
+        ),
+    ))
+}
+
 /// `x,y,z,qx,qy,qz,qw,longitudinal_velocity_mps` (the fixed route).
 pub(crate) fn parse_trajectory_csv(csv: &str) -> Result<Vec<TrajectoryPoint>, &'static str> {
     let mut points = Vec::new();
