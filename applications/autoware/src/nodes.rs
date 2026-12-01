@@ -957,6 +957,20 @@ pub fn vehicle_cmd_sink(
 
 /// One command packet (UDP port `UDP_CMD_DST_PORT`) for the AWSIM bridge: the four
 /// `/control/command/*` messages of one sink period. The bridge restamps them on the ROS clock.
+/// An uptime stamp on the host ROS clock for the bridge (0 when unknown: the bridge then uses
+/// its receive time).
+fn ros_stamp_ns(uptime: u64) -> u64 {
+    #[cfg(awsim_input)]
+    {
+        crate::input::to_ros_ns(uptime).unwrap_or(0)
+    }
+    #[cfg(not(awsim_input))]
+    {
+        let _ = uptime;
+        0
+    }
+}
+
 fn command_json(
     control: &Control,
     gear: &GearCommand,
@@ -965,9 +979,10 @@ fn command_json(
 ) -> String {
     let stamp_ns = |t: Instant| u64::try_from(t.uptime().as_nanos()).unwrap_or(u64::MAX);
     format!(
-        r#"{{"type":"command","seq":{},"stamp_ns":{},"mrm":{},"main":{},"engaged":{},"paused":{},"start_requested":{},"control":{{"velocity":{:.6},"acceleration":{:.6},"jerk":{:.6},"is_defined_acceleration":{},"is_defined_jerk":{},"steering_tire_angle":{:.6},"steering_tire_rotation_rate":{:.6},"is_defined_steering_tire_rotation_rate":{}}},"gear":{},"hazard_lights":{},"turn_indicators":{}}}"#,
+        r#"{{"type":"command","seq":{},"stamp_ns":{},"ros_stamp_ns":{},"mrm":{},"main":{},"engaged":{},"paused":{},"start_requested":{},"control":{{"velocity":{:.6},"acceleration":{:.6},"jerk":{:.6},"is_defined_acceleration":{},"is_defined_jerk":{},"steering_tire_angle":{:.6},"steering_tire_rotation_rate":{:.6},"is_defined_steering_tire_rotation_rate":{}}},"gear":{},"hazard_lights":{},"turn_indicators":{}}}"#,
         COMMAND_SEQ.fetch_add(1, Ordering::Relaxed),
         stamp_ns(control.stamp),
+        ros_stamp_ns(stamp_ns(control.stamp)),
         mrm_active(),
         GATE_MAIN_PRESENT.load(Ordering::Relaxed),
         GATE_ENGAGED.load(Ordering::Relaxed),
@@ -989,9 +1004,10 @@ fn command_json(
 
 fn odometry_json(ekf_odom: &EKFOdometry) -> String {
     format!(
-        r#"{{"header":{{"frame_id":"{}","timestamp":{}}},"child_frame_id":"{}","pose":{{"pose":{{"position":{{"x":{:.6},"y":{:.6},"z":{:.6}}},"orientation":{{"x":{:.6},"y":{:.6},"z":{:.6},"w":{:.6}}}}},"covariance":[{}]}},"twist":{{"twist":{{"linear":{{"x":{:.6},"y":{:.6},"z":{:.6}}},"angular":{{"x":{:.6},"y":{:.6},"z":{:.6}}}}},"covariance":[{}]}}}}"#,
+        r#"{{"header":{{"frame_id":"{}","timestamp":{},"ros_stamp_ns":{}}},"child_frame_id":"{}","pose":{{"pose":{{"position":{{"x":{:.6},"y":{:.6},"z":{:.6}}},"orientation":{{"x":{:.6},"y":{:.6},"z":{:.6},"w":{:.6}}}}},"covariance":[{}]}},"twist":{{"twist":{{"linear":{{"x":{:.6},"y":{:.6},"z":{:.6}}},"angular":{{"x":{:.6},"y":{:.6},"z":{:.6}}}}},"covariance":[{}]}}}}"#,
         ekf_odom.header.frame_id,
         ekf_odom.header.timestamp,
+        ros_stamp_ns(ekf_odom.header.timestamp),
         ekf_odom.child_frame_id,
         ekf_odom.pose.pose.position.x,
         ekf_odom.pose.pose.position.y,

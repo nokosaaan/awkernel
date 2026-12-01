@@ -12,8 +12,14 @@
 //! | `gate` | `gate_events.csv` |
 //! | `traj` | one trajectory point: `stamp_sec,stamp_nsec,index,count,x,y,z,qx,qy,qz,qw,v` |
 //!
-//! Every input is restamped on arrival with the Awkernel uptime (the host's ROS clock is not
-//! shared), so input ages measured downstream include the host -> guest network.
+//! Stamps: the host's ROS clock (AWSIM's sim time) is not shared with the Awkernel uptime, so
+//! the IMU / velocity / pose stamps are mapped onto the uptime by an estimated offset
+//! (`uptime = ros + offset`, see [`ClockMap`]) instead of being replaced by the arrival time.
+//! The relative timing of the measurements is then the sensors' own, as on a time-synchronised
+//! ECU pair, and the EKF compensates the pose delay (NDT processing + transport) as upstream
+//! does with the pose header stamp. Input ages measured downstream run from the measurement,
+//! not from the arrival. Trigger and gate rows are events that act on arrival and keep the
+//! arrival time. Before the first IMU row (no offset yet) every input keeps its arrival time.
 //!
 //! `traj` is the Main ECU planning output (`/planning/trajectory`, the fixed route republished
 //! by run_a_scenario.py), split into one row per point because a whole trajectory does not fit
@@ -52,6 +58,91 @@ static TRAJECTORY: Mutex<Option<Arc<Vec<TrajectoryPoint>>>> = Mutex::new(None);
 static TRAJECTORY_PARTIAL: Mutex<Option<(u64, usize, Vec<TrajectoryPoint>)>> = Mutex::new(None);
 static TRAJECTORIES_COMPLETE: AtomicU32 = AtomicU32::new(0);
 static TRAJECTORIES_DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// ROS (host sim) clock -> Awkernel uptime.
+///
+/// `offset = arrival - ros stamp` of the IMU / velocity rows, which AWSIM publishes right after
+/// its physics step, so their smallest offset is the pure clock difference plus the shortest
+/// transport. The minimum is taken over the current and the previous `CLOCK_BUCKET_NS` bucket
+/// (1-2 s), so a sample that happened to queue does not shift it, and a sim clock that drifts
+/// (AWSIM ran at ~0.9997 of real time) or jumps after a stall is followed within 2 s. O(1),
+/// no allocation: only the receiver task writes it.
+struct ClockMap {
+    bucket_start: u64,
+    current_min: Option<i64>,
+    previous_min: Option<i64>,
+}
+
+const CLOCK_BUCKET_NS: u64 = 1_000_000_000;
+
+impl ClockMap {
+    const fn new() -> Self {
+        Self {
+            bucket_start: 0,
+            current_min: None,
+            previous_min: None,
+        }
+    }
+
+    fn add(&mut self, ros_ns: u64, arrival: u64) {
+        let (Ok(ros), Ok(arr)) = (i64::try_from(ros_ns), i64::try_from(arrival)) else {
+            return;
+        };
+        let offset = arr.saturating_sub(ros);
+        if arrival.saturating_sub(self.bucket_start) >= CLOCK_BUCKET_NS {
+            self.previous_min = self.current_min;
+            self.current_min = None;
+            self.bucket_start = arrival;
+        }
+        self.current_min = Some(self.current_min.map_or(offset, |m| m.min(offset)));
+    }
+
+    fn offset(&self) -> Option<i64> {
+        match (self.current_min, self.previous_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+static CLOCK: Mutex<ClockMap> = Mutex::new(ClockMap::new());
+/// Mapped stamps later than their arrival (clamped): the offset was stale, e.g. after a jump.
+static CLAMPED_STAMPS: AtomicU32 = AtomicU32::new(0);
+
+fn clock_offset() -> Option<i64> {
+    let mut node = MCSNode::new();
+    let offset = CLOCK.lock(&mut node).offset();
+    offset
+}
+
+/// A measurement stamp (ROS clock) on the uptime; `arrival` until the offset is known. Never
+/// later than the arrival (a measurement cannot be newer than its delivery).
+fn to_uptime(ros_ns: u64, arrival: u64) -> u64 {
+    let Some(offset) = clock_offset() else {
+        return arrival;
+    };
+    let mapped = i64::try_from(ros_ns)
+        .ok()
+        .map(|ros| ros.saturating_add(offset))
+        .and_then(|t| u64::try_from(t).ok());
+    match mapped {
+        Some(t) if t <= arrival => t,
+        _ => {
+            CLAMPED_STAMPS.fetch_add(1, Ordering::Relaxed);
+            arrival
+        }
+    }
+}
+
+/// An Awkernel uptime stamp on the host ROS clock (for the outputs the bridge restamps);
+/// `None` until the offset is known.
+pub fn to_ros_ns(uptime: u64) -> Option<u64> {
+    let offset = clock_offset()?;
+    i64::try_from(uptime)
+        .ok()
+        .map(|t| t.saturating_sub(offset))
+        .and_then(|t| u64::try_from(t).ok())
+}
 
 static RECEIVED: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 static MALFORMED: AtomicU32 = AtomicU32::new(0);
@@ -221,8 +312,9 @@ async fn receiver_task() {
 fn log_counts(packets: u64) {
     let counts: Vec<u32> = RECEIVED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let (complete, dropped) = trajectory_counts();
+    let offset_ms = clock_offset().map_or(f64::NAN, |o| o as f64 / 1e6);
     log::info!(
-        "live: {} packets; {}={} {}={} {}={} {}={} {}={} {}={} (trajectories complete={} dropped={}) malformed={}",
+        "live: {} packets; {}={} {}={} {}={} {}={} {}={} {}={} (trajectories complete={} dropped={}) malformed={} clock_offset_ms={:.3} clamped_stamps={}",
         packets,
         KINDS[0],
         counts[0],
@@ -238,7 +330,9 @@ fn log_counts(packets: u64) {
         counts[5],
         complete,
         dropped,
-        MALFORMED.load(Ordering::Relaxed)
+        MALFORMED.load(Ordering::Relaxed),
+        offset_ms,
+        CLAMPED_STAMPS.load(Ordering::Relaxed)
     );
 }
 
@@ -254,14 +348,30 @@ fn handle_line(line: &str, arrival: u64) -> Result<(), &'static str> {
         .position(|k| *k == kind)
         .ok_or("unknown input kind")?;
     match index {
-        0 => IMU.set((imu_row(&fields)?, arrival)),
-        1 => VELOCITY.set((velocity_row(&fields)?, arrival)),
+        0 => {
+            let row = imu_row(&fields)?;
+            {
+                let mut node = MCSNode::new();
+                CLOCK.lock(&mut node).add(row.timestamp, arrival);
+            }
+            let stamp = to_uptime(row.timestamp, arrival);
+            IMU.set((row, stamp));
+        }
+        1 => {
+            let row = velocity_row(&fields)?;
+            {
+                let mut node = MCSNode::new();
+                CLOCK.lock(&mut node).add(row.timestamp, arrival);
+            }
+            let stamp = to_uptime(row.timestamp, arrival);
+            VELOCITY.set((row, stamp));
+        }
         2 => {
-            let (_, pose, covariance) = pose_row(&fields)?;
+            let (ros_ns, pose, covariance) = pose_row(&fields)?;
             let msg = PoseWithCovarianceStamped {
                 header: common_types::Header {
                     frame_id: "map",
-                    timestamp: arrival,
+                    timestamp: to_uptime(ros_ns, arrival),
                 },
                 pose: PoseWithCovariance { pose, covariance },
             };

@@ -147,6 +147,18 @@ pub fn to_uptime(stamp_ns: u64) -> u64 {
         .saturating_add(stamp_ns.saturating_sub(BAG_T0_NS.load(Ordering::Relaxed)))
 }
 
+/// Awkernel uptime -> bag (ROS) time, the inverse of [`to_uptime`] (for the outputs the bridge
+/// restamps). `None` before the replay started.
+pub fn to_ros_ns(uptime: u64) -> Option<u64> {
+    let start = START_UPTIME_NS.load(Ordering::Relaxed);
+    if start == 0 {
+        return None;
+    }
+    BAG_T0_NS
+        .load(Ordering::Relaxed)
+        .checked_add(uptime.checked_sub(start)?)
+}
+
 /// Advance `cursor` past every due row; return the latest due row's index and whether it was
 /// newly reached on this call. `None` before the first row is due.
 fn latest_due<T>(
