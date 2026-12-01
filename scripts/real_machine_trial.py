@@ -430,7 +430,12 @@ def stage_group(dags_dir, dag_names, staging_dir):
 # busy_work does a calibrated amount of work, so the time follows the core's
 # speed; cpu_time runs until the task has been on a CPU for the specified
 # time (the `rd_gen_cpu_time` userland feature), so the work follows it.
+# cpu_time is the default: a node then uses exactly its WCET, which is what
+# the schedulability analysis assumes, so a deviation from the theory is the
+# scheduler's own. busy_work also stretches a node past its WCET under
+# interference (HT, interrupts), mixing that in.
 EXEC_MODE_FEATURES = {"busy_work": None, "cpu_time": "rd_gen_cpu_time"}
+DEFAULT_EXEC_MODE = "cpu_time"
 
 # The x86 LAPIC timer runs in periodic mode by default (a safety net against
 # a lost edge-triggered interrupt, see `awkernel_lib::timer`); the
@@ -439,7 +444,7 @@ ONE_SHOT_TIMER_FEATURE = "fully_one_shot_timer"
 
 
 def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_disable=True, fix_freq=True,
-              fluid_pool_cpus=None, exec_mode="busy_work", one_shot_timer=False):
+              fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False):
     make_args = ["make", "x86_64", "RELEASE=1"]
     features = []
     algo_feature = ALGO_FEATURES[algorithm]
@@ -822,11 +827,12 @@ def parse_args():
     p.add_argument("--no-fix-freq", action="store_true",
                     help="build without the kernel's fix_freq feature, i.e. leave CPU frequency "
                          "under firmware control including turbo (default: fix_freq is on)")
-    p.add_argument("--exec-mode", choices=sorted(EXEC_MODE_FEATURES), default="busy_work",
-                   help="how a node's execution time is realized: busy_work (default) does the calibrated "
-                        "amount of work, so the time follows the core's speed; cpu_time runs until the node "
-                        "has been on a CPU for its specified time (adds the rd_gen_cpu_time feature). "
-                        "cpu_time trials go to real_machine_cpu_time/ by default so the two never mix")
+    p.add_argument("--exec-mode", choices=sorted(EXEC_MODE_FEATURES), default=DEFAULT_EXEC_MODE,
+                   help="how a node's execution time is realized: cpu_time (default) runs until the node "
+                        "has been on a CPU for its specified time (adds the rd_gen_cpu_time feature), so it "
+                        "uses exactly its WCET; busy_work does the calibrated amount of work, so the time "
+                        "follows the core's speed. The log directory stays per mode so the two never mix: "
+                        "cpu_time trials go to real_machine_cpu_time/, busy_work trials to real_machine/")
     p.add_argument("--one-shot-timer", action="store_true",
                    help="build with the fully_one_shot_timer feature: arm the x86 LAPIC timer in one-shot mode "
                         "instead of the default periodic mode. These trials go to real_machine*_oneshot/ by "
