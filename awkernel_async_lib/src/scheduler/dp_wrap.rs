@@ -613,7 +613,7 @@ impl Scheduler for DpWrapScheduler {
         }
     }
 
-    fn get_next(&self, execution_ensured: bool) -> Option<Arc<Task>> {
+    fn get_next(&self) -> Option<Arc<Task>> {
         let cpu_id = awkernel_lib::cpu::cpu_id();
         let (dag_id, slot) = own_slot();
         if NODE_SLOTS && dag_id.is_none() && !in_dagfluid_pool(cpu_id) {
@@ -646,7 +646,7 @@ impl Scheduler for DpWrapScheduler {
         };
         if let Some(task) = node_task {
             let task = task?;
-            if execution_ensured {
+            {
                 let mut node = MCSNode::new();
                 let mut task_info = task.info.lock(&mut node);
                 if task_info.state == State::Preempted {
@@ -676,13 +676,11 @@ impl Scheduler for DpWrapScheduler {
                 if task_info.state == State::Preempted {
                     task_info.need_preemption = false;
                 }
-                if execution_ensured {
-                    task_info.state = State::Running;
-                    set_current_task(awkernel_lib::cpu::cpu_id(), task.task.id);
-                    // The run loop picked the entitled DAG's task up: the
-                    // successor of an idle-path switch (`dp_switch::measure`).
-                    dp_switch::measure::decided(cpu_id, task.task.id);
-                }
+                task_info.state = State::Running;
+                set_current_task(cpu_id, task.task.id);
+                // The run loop picked the entitled DAG's task up: the
+                // successor of an idle-path switch (`dp_switch::measure`).
+                dp_switch::measure::decided(cpu_id, task.task.id);
             }
 
             return Some(task.task);

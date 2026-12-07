@@ -332,11 +332,12 @@ pub(crate) trait Scheduler {
     fn wake_task(&self, task: Arc<Task>);
 
     /// Get the next executable task.
-    fn get_next(&self, execution_ensured: bool) -> Option<Arc<Task>>;
+    /// The dequeued task is marked as running on the calling CPU.
+    fn get_next(&self) -> Option<Arc<Task>>;
 
     /// Dequeue the task at the head of the run queue, but only if `pred`
     /// accepts it. A rejected task stays at the head of the run queue.
-    /// Unlike `get_next(true)`, the dequeued task is not marked as running.
+    /// Unlike `get_next()`, the dequeued task is not marked as running.
     ///
     /// The check and the dequeue must be done without releasing the lock of
     /// the run queue, so that the dequeued task is the one `pred` accepted.
@@ -372,7 +373,7 @@ pub(crate) fn clustered_queued_cpu_mask() -> CpuSet {
 
 /// Get the next executable task.
 #[inline]
-pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
+pub(crate) fn get_next_task() -> Option<Arc<Task>> {
     let cpu_id = awkernel_lib::cpu::cpu_id();
     // DAG-Fluid switch latency breakdown (idle path, `perf` only): no-ops
     // unless this CPU has an open switch record.
@@ -402,7 +403,7 @@ pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
     {
         let task = PRIORITY_LIST[..get_num_dag_pool_schedulers()]
             .iter()
-            .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next(execution_ensured));
+            .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next());
         if task.is_some() {
             return task;
         }
@@ -416,7 +417,7 @@ pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
     if num_clustered_tasks > 0 {
         let task = clustered_schedulers()
             .iter()
-            .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next(execution_ensured));
+            .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next());
 
         // The counter is decremented by the ClusteredTask::take() call inside
         // get_next() (Drop is a no-op once take() has run).
@@ -436,7 +437,7 @@ pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
     // pop.
     PRIORITY_LIST[get_num_dag_pool_schedulers() + get_num_clustered_schedulers()..]
         .iter()
-        .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next(execution_ensured))
+        .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next())
 }
 
 /// The result of [`Scheduler::get_next_if`].

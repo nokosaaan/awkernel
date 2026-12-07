@@ -144,7 +144,7 @@ aarch64_virt = [
 ]
 spinlock = ["awkernel_lib/spinlock"]
 linux = []
-dvfs = []
+
 fully_one_shot_timer = ["awkernel_drivers/fully_one_shot_timer"]
 
 # Skip waking any AP whose local APIC ID has bit 0 set, i.e. every SMT/Hyper-
@@ -160,3 +160,4 @@ smt_disable = []
 # core uses its own level, so hybrid P/E-cores each run at their own base clock.
 # Off by default; no effect on CPUs without HWP (e.g. QEMU).
 fix_freq = []
+dvfs = ["awkernel_async_lib/dvfs"]

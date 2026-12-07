@@ -41,6 +41,23 @@ pub fn init() {
     }
 }
 
+#[cfg(feature = "dvfs")]
+pub fn init_with_freq(freq: u64) {
+    let scheduler = SchedulerType::PrioritizedFIFO(0);
+    let task_id = task::spawn_with_freq(SERVICE_NAME.into(), console_handler(), scheduler, freq);
+    if let Some(irq) = awkernel_lib::console::irq_id() {
+        if awkernel_lib::interrupt::register_handler(
+            irq,
+            "serial port (awkernel_shell)".into(),
+            Box::new(move |_irq| task::wake(task_id)),
+        )
+        .is_err()
+        {
+            log::warn!("Failed to initialize UART's interrupt handler.");
+        }
+    }
+}
+
 async fn console_handler() -> TaskResult {
     log::info!("Start {SERVICE_NAME}.");
 
@@ -385,9 +402,15 @@ fn print_tasks() {
 
     console::print("Tasks:\r\n");
 
+    #[cfg(not(feature = "dvfs"))]
     let msg = format!(
         "{:>5}  {:<10} {:>14} {:>14} {:>10} name\r\n",
         "ID", "State", "#Preemption", "Last Executed", "DAG"
+    );
+    #[cfg(feature = "dvfs")]
+    let msg = format!(
+        "{:>5}  {:<10} {:<10} {:>14} {:>14} name\r\n",
+        "ID", "State", "Freq (MHz)", "#Preemption", "Last Executed"
     );
     console::print(&msg);
 
@@ -402,6 +425,7 @@ fn print_tasks() {
             None => "-".into(),
         };
 
+        #[cfg(not(feature = "dvfs"))]
         let msg = format!(
             "{:>5}{} {:<10} {:>14} {:>14} {:>10} {}\r\n",
             t.id,
@@ -412,6 +436,24 @@ fn print_tasks() {
             dag,
             t.name,
         );
+
+        #[cfg(feature = "dvfs")]
+        let msg = {
+            let freq = info
+                .get_freq()
+                .map(|f| format!("{}", f / 1_000_000))
+                .unwrap_or("N/A".into());
+            format!(
+                "{:>5}{} {:<10} {:<10} {:>14} {:>14} {}\r\n",
+                t.id,
+                if info.panicked() { "*" } else { " " },
+                state,
+                freq,
+                info.get_num_preemption(),
+                info.get_last_executed().uptime().as_micros(),
+                t.name,
+            )
+        };
 
         console::print(&msg);
     }

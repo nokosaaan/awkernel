@@ -147,7 +147,7 @@ impl Scheduler for PassiveVpScheduler {
         }
     }
 
-    fn get_next(&self, execution_ensured: bool) -> Option<Arc<Task>> {
+    fn get_next(&self) -> Option<Arc<Task>> {
         let cpu_id = awkernel_lib::cpu::cpu_id();
         if active_vp_is_busy(cpu_id) {
             return None;
@@ -173,10 +173,8 @@ impl Scheduler for PassiveVpScheduler {
                 if task_info.state == State::Preempted {
                     task_info.need_preemption = false;
                 }
-                if execution_ensured {
-                    task_info.state = State::Running;
-                    set_current_task(cpu_id, task.id);
-                }
+                task_info.state = State::Running;
+                set_current_task(cpu_id, task.id);
             }
 
             return Some(task);
