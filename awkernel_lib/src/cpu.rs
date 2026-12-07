@@ -135,6 +135,35 @@ pub fn wait_init_sleep() {
     sleep_cpu_no_std::wait_init();
 }
 
+/// Make `cpu_id` idle by polling instead of halting (see
+/// `sleep_cpu_no_std::set_idle_poll`). No effect on `std`.
+pub fn set_idle_poll(cpu_id: usize, enable: bool) {
+    #[cfg(not(feature = "std"))]
+    sleep_cpu_no_std::set_idle_poll(cpu_id, enable);
+    #[cfg(feature = "std")]
+    let _ = (cpu_id, enable);
+}
+
+/// Whether this build runs under a hypervisor (x86_64: KVM paravirt or the
+/// CPUID hypervisor bit). Always `false` elsewhere.
+pub fn is_virtualized() -> bool {
+    #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
+    {
+        sleep_cpu_no_std::is_virtualized()
+    }
+    #[cfg(not(all(not(feature = "std"), target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Only the x86 preemption IPI needs it (`interrupt::handle_preemption`);
+/// every other handler path ends in `reset_wakeup_timer`, which notes it.
+#[cfg(all(not(feature = "std"), feature = "x86"))]
+pub(crate) fn note_interrupt() {
+    sleep_cpu_no_std::note_interrupt();
+}
+
 #[allow(dead_code)] // temporary for RV64
 #[cfg(not(feature = "std"))]
 pub(crate) fn reset_wakeup_timer() {

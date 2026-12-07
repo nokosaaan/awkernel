@@ -57,6 +57,9 @@ dagfluid_event = []
 # and a CPU runs only that node during the slot (see `dag_sched::planner`
 # and `scheduler::dp_wrap`). Time-driven (①) only.
 dagfluid_node = []
+# DAG-Fluid pool CPUs idle by polling instead of `hlt` (real hardware only;
+# see `dag_sched::planner::enable_idle_poll`).
+dagfluid_idle_poll = []
 # Count each task's CPU time and offer `task::cpu_time::spin_cpu_time`, a
 # busy loop that runs for a given amount of CPU time instead of a given
 # amount of calibrated work (see that module).

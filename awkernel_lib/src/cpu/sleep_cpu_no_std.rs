@@ -1,7 +1,7 @@
 use super::{SleepCpu, NUM_MAX_CPU};
 use array_macro::array;
 use core::{
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -21,6 +21,64 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// Per-CPU sleep state tag
 static CPU_SLEEP_TAG: [AtomicU32; NUM_MAX_CPU] =
     array![_ => AtomicU32::new(SleepTag::Active as u32); NUM_MAX_CPU];
+
+/// Per-CPU: idle by polling instead of `hlt` (see [`set_idle_poll`]).
+static IDLE_POLL: [AtomicBool; NUM_MAX_CPU] = array![_ => AtomicBool::new(false); NUM_MAX_CPU];
+
+/// Per-CPU count of interrupt handler runs ([`note_interrupt`]). A polling
+/// CPU leaves its idle loop when this changes, as `hlt` returns on any
+/// interrupt.
+static IRQ_EPOCH: [AtomicU64; NUM_MAX_CPU] = array![_ => AtomicU64::new(0); NUM_MAX_CPU];
+
+/// Make `cpu_id` idle by polling (`true`) or by `hlt` (`false`, the default).
+///
+/// A polling CPU spins in [`SleepCpu::sleep`] until it is woken, an interrupt
+/// handler runs on it, or the timeout passes, so it starts running again
+/// without the wake-up from `hlt` (and C1E's slower exit, if the firmware
+/// enables it). Waking it needs no IPI: [`SleepCpu::wake_up`] only changes
+/// its sleep tag, which the CPU polls. Its idle-wakeup safety net
+/// (`wakeup_interval()` timer) is not armed either: it only exists to recover
+/// an IPI lost while the CPU halts.
+///
+/// The cost is a CPU that never halts: on a virtual machine every polling
+/// vCPU keeps a host thread busy (see `wakeup_interval`'s history, #657).
+pub fn set_idle_poll(cpu_id: usize, enable: bool) {
+    if let Some(flag) = IDLE_POLL.get(cpu_id) {
+        flag.store(enable, Ordering::Release);
+    }
+}
+
+#[inline(always)]
+fn idle_poll(cpu_id: usize) -> bool {
+    IDLE_POLL
+        .get(cpu_id)
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Record that an interrupt handler ran on this CPU (see [`IRQ_EPOCH`]).
+#[inline(always)]
+pub fn note_interrupt() {
+    if let Some(epoch) = IRQ_EPOCH.get(super::cpu_id()) {
+        epoch.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Spin until `cpu_id`'s sleep tag leaves `Waiting`, an interrupt handler
+/// runs on it (its [`IRQ_EPOCH`] moves from `epoch`), or `timeout` from
+/// `start` passes. Interrupts must be enabled.
+fn poll_idle(cpu_id: usize, epoch: u64, start: crate::time::Instant, timeout: Option<&Duration>) {
+    loop {
+        if CPU_SLEEP_TAG[cpu_id].load(Ordering::Acquire) != SleepTag::Waiting as u32
+            || IRQ_EPOCH[cpu_id].load(Ordering::Acquire) != epoch
+        {
+            return;
+        }
+        if timeout.is_some_and(|timeout| start.elapsed() >= *timeout) {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
 
 struct ResetTimer;
 
@@ -61,6 +119,11 @@ impl SleepCpu for SleepCpuNoStd {
             CPU_SLEEP_TAG[cpu_id].store(SleepTag::Active as u32, Ordering::Release);
             return;
         }
+
+        let poll = idle_poll(cpu_id);
+        // Read before interrupts are enabled, so that a handler running from
+        // here on ends the polling loop.
+        let epoch = IRQ_EPOCH[cpu_id].load(Ordering::Acquire);
 
         {
             // enable interrupts and halt until IPI arrives
@@ -111,7 +174,13 @@ impl SleepCpu for SleepCpuNoStd {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return,
-                Err(x) if x == SleepTag::Waiting as u32 => crate::delay::wait_interrupt(),
+                Err(x) if x == SleepTag::Waiting as u32 => {
+                    if poll {
+                        poll_idle(cpu_id, epoch, start, timeout.as_ref());
+                    } else {
+                        crate::delay::wait_interrupt();
+                    }
+                }
                 Err(_) => unreachable!(),
             }
         }
@@ -163,15 +232,20 @@ impl SleepCpu for SleepCpuNoStd {
                         )
                         .is_ok()
                     {
-                        let irq = crate::interrupt::get_wakeup_irq();
-                        crate::interrupt::send_ipi(irq, cpu_id as u32);
+                        // A polling CPU sees the tag change by itself.
+                        if !idle_poll(cpu_id) {
+                            let irq = crate::interrupt::get_wakeup_irq();
+                            crate::interrupt::send_ipi(irq, cpu_id as u32);
+                        }
                         return true;
                     }
                 }
                 x if x == SleepTag::Waking as u32 => {
                     // wake-up already pending
-                    let irq = crate::interrupt::get_wakeup_irq();
-                    crate::interrupt::send_ipi(irq, cpu_id as u32);
+                    if !idle_poll(cpu_id) {
+                        let irq = crate::interrupt::get_wakeup_irq();
+                        crate::interrupt::send_ipi(irq, cpu_id as u32);
+                    }
                     return false;
                 }
                 x if x == SleepTag::Continue as u32 => {
@@ -200,7 +274,7 @@ fn wakeup_interval() -> Duration {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn is_virtualized() -> bool {
+pub(super) fn is_virtualized() -> bool {
     use core::arch::x86_64::__cpuid;
 
     if crate::arch::x86_64::kvm::pvclock::available()
@@ -233,7 +307,11 @@ pub(super) unsafe fn init() {
     crate::timer::register_timer_callback(
         crate::timer::TimerRequestId::IdleWakeup,
         Box::new(|| {
-            let state = CPU_SLEEP_TAG[super::cpu_id()].load(Ordering::Relaxed);
+            let cpu_id = super::cpu_id();
+            if idle_poll(cpu_id) {
+                return;
+            }
+            let state = CPU_SLEEP_TAG[cpu_id].load(Ordering::Relaxed);
             if state == SleepTag::Waiting as u32 || state == SleepTag::Waking as u32 {
                 crate::timer::request_at(
                     crate::timer::TimerRequestId::IdleWakeup,
@@ -269,6 +347,14 @@ pub(super) fn wait_init() {
 #[inline(always)]
 pub fn reset_wakeup_timer() {
     let cpu_id = crate::cpu::cpu_id();
+
+    // Called at the end of every interrupt handler run: also ends a polling
+    // CPU's idle loop, as `hlt` would return. A polling CPU needs no
+    // safety-net timer (see `set_idle_poll`).
+    note_interrupt();
+    if idle_poll(cpu_id) {
+        return;
+    }
 
     let state = CPU_SLEEP_TAG[cpu_id].load(Ordering::Relaxed);
 

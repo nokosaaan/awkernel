@@ -419,6 +419,12 @@ pub fn handle_irqs(is_task: bool) {
 pub fn handle_preemption() {
     use core::mem::transmute;
 
+    // The preemption IPI ends a polling CPU's idle loop too, as `hlt` would
+    // return (see `cpu::set_idle_poll`). Before `preemption()`, which may
+    // switch this thread away.
+    #[cfg(not(feature = "std"))]
+    crate::cpu::note_interrupt();
+
     let ptr = PREEMPT_FN.load(Ordering::Relaxed);
     let preemption = unsafe { transmute::<*mut (), fn()>(ptr) };
     preemption();

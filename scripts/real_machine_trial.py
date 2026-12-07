@@ -442,9 +442,15 @@ DEFAULT_EXEC_MODE = "cpu_time"
 # `fully_one_shot_timer` userland feature arms it in true one-shot mode.
 ONE_SHOT_TIMER_FEATURE = "fully_one_shot_timer"
 
+# DAG-Fluid pool CPUs idle by polling instead of `hlt` (the
+# `rd_gen_dagfluid_idle_poll` userland feature, see
+# `dag_sched::planner::enable_idle_poll`). Added only for the dagfluid*
+# algorithms: the other policies have no DAG-Fluid pool.
+IDLE_POLL_FEATURE = "rd_gen_dagfluid_idle_poll"
+
 
 def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_disable=True, fix_freq=True,
-              fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False):
+              fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False, idle_poll=False):
     make_args = ["make", "x86_64", "RELEASE=1"]
     features = []
     algo_feature = ALGO_FEATURES[algorithm]
@@ -463,6 +469,8 @@ def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_dis
         features.append(EXEC_MODE_FEATURES[exec_mode])
     if one_shot_timer:
         features.append(ONE_SHOT_TIMER_FEATURE)
+    if idle_poll and algorithm.startswith("dagfluid"):
+        features.append(IDLE_POLL_FEATURE)
     if features:
         make_args.append(f"EXTRA_FEATURES=--features {','.join(features)}")
     env = {**os.environ, "RD_GEN_DAGS_DIR": str(staging_dir)}
@@ -628,12 +636,12 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
     record's primary key)."""
     trial_id = next_trial_id(state)
     print(f"--- trial {batch_id} (algorithm={algorithm}, smt_disable={args.smt_disable}, fix_freq={args.fix_freq}, "
-          f"exec_mode={args.exec_mode}, timer={'one-shot' if args.one_shot_timer else 'periodic'}) ---")
+          f"exec_mode={args.exec_mode}, timer={'one-shot' if args.one_shot_timer else 'periodic'}, idle={'poll' if args.idle_poll else 'hlt'}) ---")
 
     fluid_pool_cpus = resolve_fluid_pool_cpus(args, algorithm, trial_record)
     run_build(
         args.awkernel_dir, args.staging_dir, args.dry_run, algorithm, args.smt_disable, args.fix_freq,
-        fluid_pool_cpus, args.exec_mode, args.one_shot_timer,
+        fluid_pool_cpus, args.exec_mode, args.one_shot_timer, args.idle_poll,
     )
 
     log_path = args.log_dir / f"{args.log_prefix}{batch_id}_{algorithm}.log"
@@ -666,6 +674,8 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
         "fix_freq": args.fix_freq,
         "exec_mode": args.exec_mode,
         "timer_mode": "one-shot" if args.one_shot_timer else "periodic",
+        # DAG-Fluid pool CPUs only; every other algorithm halts regardless.
+        "idle_mode": "poll" if args.idle_poll and algorithm.startswith("dagfluid") else "hlt",
         "fluid_pool_cpus": fluid_pool_cpus,
         **selection_info,
         # This algorithm's own offline verdict for the staged set (the
@@ -837,6 +847,10 @@ def parse_args():
                    help="build with the fully_one_shot_timer feature: arm the x86 LAPIC timer in one-shot mode "
                         "instead of the default periodic mode. These trials go to real_machine*_oneshot/ by "
                         "default so they never mix with periodic ones")
+    p.add_argument("--idle-poll", action="store_true",
+                   help="dagfluid* only: build with the rd_gen_dagfluid_idle_poll feature, so the DAG-Fluid "
+                        "pool CPUs idle by polling instead of hlt (no IPI or hlt exit on wake-up). These "
+                        "trials go to real_machine*_idlepoll/ by default so they never mix with hlt ones")
     p.add_argument("--dry-run", action="store_true", help="print planned actions without touching the network/build/serial port")
     args = p.parse_args()
     args.smt_disable = not args.no_smt_disable
@@ -849,6 +863,8 @@ def parse_args():
         suffix = "" if args.exec_mode == "busy_work" else f"_{args.exec_mode}"
         if args.one_shot_timer:
             suffix += "_oneshot"
+        if args.idle_poll:
+            suffix += "_idlepoll"
         if args.trials_jsonl is not None:
             args.log_dir = args.trials_jsonl.expanduser().resolve().parent / f"real_machine{suffix}"
         else:

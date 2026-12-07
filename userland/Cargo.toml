@@ -145,6 +145,9 @@ rd_gen_dagfluid_event = ["rd_gen_to_dags", "rd_gen_to_dags/dagfluid_event"]
 # DAG-Fluid with per-node slots (each slot belongs to one node, not the
 # whole DAG), time-driven (①).
 rd_gen_dagfluid_node = ["rd_gen_to_dags", "rd_gen_to_dags/dagfluid_node"]
+# DAG-Fluid pool CPUs idle by polling instead of `hlt` (combine with any
+# rd_gen_dagfluid* feature above; real hardware only).
+rd_gen_dagfluid_idle_poll = ["rd_gen_to_dags", "rd_gen_to_dags/dagfluid_idle_poll"]
 # Run every rd_gen_to_dags node for its execution time in CPU time instead
 # of a calibrated amount of work (combine with any policy feature above).
 rd_gen_cpu_time = ["rd_gen_to_dags", "rd_gen_to_dags/cpu_time_work"]

@@ -402,6 +402,8 @@ fn anchor_of(ring: &JobRing) -> Option<Instant> {
 pub fn spawn_planner() {
     // Per-node slots stop a node through a placeholder task per CPU.
     crate::scheduler::dp_wrap::spawn_placeholders(super::resource::dagfluid_pool_cpu_set().iter());
+    #[cfg(feature = "dagfluid_idle_poll")]
+    enable_idle_poll();
     crate::task::spawn(
         "dag_fluid planner".into(),
         #[cfg(not(feature = "dagfluid_event"))]
@@ -409,6 +411,27 @@ pub fn spawn_planner() {
         #[cfg(feature = "dagfluid_event")]
         run_planner_event(),
         crate::scheduler::SchedulerType::PrioritizedFIFO(31),
+    );
+}
+
+/// `dagfluid_idle_poll`: every DAG-Fluid pool CPU idles by polling instead
+/// of `hlt` (`awkernel_lib::cpu::set_idle_poll`), so an idle CPU starts its
+/// slot's node without the wake-up from `hlt` and is woken without an IPI.
+/// The other CPUs keep halting. Not on a virtual machine: a polling vCPU
+/// keeps a host thread busy (the CPU runaway of upstream #657).
+#[cfg(feature = "dagfluid_idle_poll")]
+fn enable_idle_poll() {
+    if awkernel_lib::cpu::is_virtualized() {
+        log::warn!("dagfluid_idle_poll: virtualized, pool CPUs keep halting");
+        return;
+    }
+    let cpus = super::resource::dagfluid_pool_cpu_set();
+    for cpu in cpus.iter() {
+        awkernel_lib::cpu::set_idle_poll(cpu, true);
+    }
+    log::info!(
+        "dagfluid_idle_poll: CPUs {:?} idle by polling",
+        cpus.iter().collect::<alloc::vec::Vec<_>>()
     );
 }
 
