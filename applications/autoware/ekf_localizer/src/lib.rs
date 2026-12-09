@@ -43,8 +43,6 @@ mod warn_throttle;
 
 use alloc::{vec, vec::Vec};
 pub use common_types::Header;
-use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
 use libm::{atan2, cos, sin};
 use nalgebra::{
     DMatrix, DVector, Matrix6, Quaternion as NQuaternion, Unit, UnitQuaternion, Vector3, Vector6,
@@ -67,8 +65,6 @@ use state_transition::{
     create_state_transition_matrix, normalize_yaw, predict_next_state, process_noise_covariance,
 };
 use warn_throttle::WarnThrottle;
-
-static EKF_MODULE_INSTANCE: AtomicPtr<EKFModule> = AtomicPtr::new(null_mut());
 
 // XYZRPY (6x6, row-major) covariance array indices, same layout as measurement.rs/covariance.rs.
 const POSE_COV_X_X: usize = 0;
@@ -931,34 +927,6 @@ pub fn apply_twist_observability_gate(
 ) {
     if twist.twist.twist.linear.x.abs() < threshold_observable_velocity_mps {
         twist.twist.covariance[0] = 10000.0;
-    }
-}
-
-/// Stand-in for the node-layer ownership `EKFModule` doesn't have yet (upstream's
-/// `EKFLocalizer` owns its `EKFModule` via `std::make_unique`, as a regular member). Once
-/// DAG/pub-sub wiring gives this crate an equivalent task/node struct that owns an
-/// `EKFModule` instance directly, callers should go through that instead of this lazily
-/// initialized global singleton, and this function should be removed.
-pub fn get_or_initialize_default_module() -> &'static mut EKFModule {
-    let existing = EKF_MODULE_INSTANCE.load(AtomicOrdering::Acquire);
-    if !existing.is_null() {
-        return unsafe { &mut *existing };
-    }
-
-    let boxed = alloc::boxed::Box::new(EKFModule::new(EKFParameters::default()));
-    let ptr = alloc::boxed::Box::into_raw(boxed);
-
-    match EKF_MODULE_INSTANCE.compare_exchange(
-        null_mut(),
-        ptr,
-        AtomicOrdering::AcqRel,
-        AtomicOrdering::Acquire,
-    ) {
-        Ok(_) => unsafe { &mut *ptr },
-        Err(existing_ptr) => unsafe {
-            let _ = alloc::boxed::Box::from_raw(ptr);
-            &mut *existing_ptr
-        },
     }
 }
 
