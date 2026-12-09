@@ -5,13 +5,14 @@ use core::sync::atomic::Ordering;
 use core::time::Duration;
 
 use crate::{
-    task::{get_current_task, get_scheduler_type_by_task_id, Task},
+    task::{get_current_task, get_scheduler_type_by_task_id, State, Task, NUM_TASK_IN_QUEUE},
     time::Instant,
 };
 use alloc::collections::{binary_heap::BinaryHeap, btree_map::BTreeMap};
 use alloc::sync::Arc;
 use awkernel_lib::{
     cpu::{num_cpu, CpuSet},
+    priority_queue::PriorityQueue,
     sync::mutex::{MCSNode, Mutex},
     verified::delta_list::DeltaList,
 };
@@ -19,8 +20,9 @@ use awkernel_lib::{
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
 
-mod clustered_edf;
-pub mod gedf;
+mod clustered;
+mod edf;
+mod llft;
 pub(super) mod panicked;
 mod prioritized_fifo;
 mod prioritized_rr;
@@ -75,7 +77,7 @@ pub fn move_preemption_pending(cpu_id: usize) -> Option<BinaryHeap<Arc<Task>>> {
 /// 0 is the lowest priority and 31 is the highest priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerType {
-    /// Clustered EDF: `(relative_deadline, cpu_set)`.
+    /// Earliest Deadline First (EDF): `(relative_deadline, cpu_set)`.
     ///
     /// `cpu_set` is the set of cores the task may run on. It is normalized at
     /// spawn time: CPU 0 (the primary core) and any out-of-range bits are
@@ -83,8 +85,16 @@ pub enum SchedulerType {
     /// one naming only CPU 0 or out-of-range cores — the task is **not**
     /// rejected; it falls back to all worker cores (`1..num_cpu()`) with a
     /// warning.
-    ClusteredEDF(u64, CpuSet),
-    GEDF(u64), // relative deadline
+    ///
+    /// `CpuSet::all()` gives global EDF, and a one-core set gives
+    /// partitioned EDF.
+    EDF(u64, CpuSet),
+    /// Least Latest Finish Time (LLFT): `(relative_deadline, cpu_set)`.
+    ///
+    /// DAG tasks are ordered by their estimated latest finish; standalone
+    /// tasks use their relative deadline in microseconds. Affinity is
+    /// normalized in the same way as for EDF.
+    LLFT(u64, CpuSet),
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
@@ -94,11 +104,8 @@ impl SchedulerType {
     pub const fn equals(&self, other: &Self) -> bool {
         matches!(
             (self, other),
-            (SchedulerType::GEDF(_), SchedulerType::GEDF(_))
-                | (
-                    SchedulerType::ClusteredEDF(_, _),
-                    SchedulerType::ClusteredEDF(_, _)
-                )
+            (SchedulerType::EDF(_, _), SchedulerType::EDF(_, _))
+                | (SchedulerType::LLFT(_, _), SchedulerType::LLFT(_, _))
                 | (
                     SchedulerType::PrioritizedFIFO(_),
                     SchedulerType::PrioritizedFIFO(_)
@@ -111,13 +118,13 @@ impl SchedulerType {
         )
     }
 
-    /// Return the CPU affinity set if this is a [`SchedulerType::ClusteredEDF`] scheduler.
+    /// Return the CPU affinity set for a clustered scheduler.
     ///
     /// Returns `Some(set)` where `set` is the set of CPU cores (`1..num_cpu()`) the task
     /// may run on. Returns `None` for all other scheduler variants.
     pub const fn cpu_set(&self) -> Option<CpuSet> {
         match self {
-            SchedulerType::ClusteredEDF(_, set) => Some(*set),
+            SchedulerType::EDF(_, set) | SchedulerType::LLFT(_, set) => Some(*set),
             _ => None,
         }
     }
@@ -127,7 +134,7 @@ impl SchedulerType {
     /// scheduler; it is the single source of truth for the clustered prefix
     /// of `PRIORITY_LIST`.
     pub const fn is_clustered(&self) -> bool {
-        matches!(self, SchedulerType::ClusteredEDF(_, _))
+        matches!(self, SchedulerType::EDF(_, _) | SchedulerType::LLFT(_, _))
     }
 }
 
@@ -136,9 +143,9 @@ impl SchedulerType {
 /// `priority()` returns the priority of the scheduler for preemption.
 ///
 /// - The highest priority.
-///   - Clustered EDF scheduler.
+///   - EDF scheduler.
 /// - The second highest priority.
-///   - GEDF scheduler.
+///   - LLFT scheduler.
 /// - The third highest priority.
 ///   - Prioritized FIFO scheduler.
 /// - The fourth highest priority.
@@ -146,8 +153,8 @@ impl SchedulerType {
 /// - The lowest priority.
 ///   - Panicked scheduler.
 static PRIORITY_LIST: [SchedulerType; 5] = [
-    SchedulerType::ClusteredEDF(0, CpuSet::empty()),
-    SchedulerType::GEDF(0),
+    SchedulerType::EDF(0, CpuSet::empty()),
+    SchedulerType::LLFT(0, CpuSet::empty()),
     SchedulerType::PrioritizedFIFO(0),
     SchedulerType::PrioritizedRR(0),
     SchedulerType::Panicked,
@@ -166,9 +173,8 @@ const fn get_num_clustered_schedulers() -> usize {
     count
 }
 
-// `get_next_task` and `NUM_TASK_IN_QUEUE` accounting rely on the clustered
-// schedulers forming a strict prefix of `PRIORITY_LIST`. Reject any reorder
-// at compile time.
+// `get_next_task` relies on the clustered schedulers forming a strict prefix
+// of `PRIORITY_LIST`. Reject any reorder at compile time.
 const _: () = {
     let mut i = get_num_clustered_schedulers();
     while i < PRIORITY_LIST.len() {
@@ -193,21 +199,34 @@ static GLOBAL_WAKE_GET_MUTEX: Mutex<()> = Mutex::new(());
 /// # Implementing a clustered scheduler
 ///
 /// A clustered scheduler keeps tasks that may run only on a subset of CPUs.
-/// Every clustered scheduler must:
+/// Use [`clustered::ClusteredScheduler`] to share the affinity-aware queue,
+/// clustered-task accounting, and queued CPU mask implementation. Implement
+/// [`clustered::ClusteredOrdering`] to identify the scheduler type and define
+/// how ready tasks are ordered.
 ///
-/// 1. Wrap each entry of its run queue in [`ClusteredTask`] so that
-///    `NUM_CLUSTERED_TASKS_IN_QUEUE` is kept consistent.
-/// 2. Implement [`Scheduler::queued_cpu_mask`] to report the exact set of
-///    CPUs its queued tasks are runnable on (`wake_workers` relies on it).
-/// 3. Be placed in the clustered prefix of `PRIORITY_LIST` and be matched by
-///    `SchedulerType::is_clustered` (checked at compile time).
+/// The scheduler type must still be placed in the clustered prefix of
+/// `PRIORITY_LIST` and matched by [`SchedulerType::is_clustered`]. The prefix
+/// requirement is checked at compile time.
 pub(crate) trait Scheduler {
     /// Enqueue an executable task.
     /// The enqueued task will be taken by `get_next()`.
     fn wake_task(&self, task: Arc<Task>);
 
     /// Get the next executable task.
-    fn get_next(&self, execution_ensured: bool) -> Option<Arc<Task>>;
+    /// The dequeued task is marked as running on the calling CPU.
+    fn get_next(&self) -> Option<Arc<Task>>;
+
+    /// Dequeue the task at the head of the run queue, but only if `pred`
+    /// accepts it. A rejected task stays at the head of the run queue.
+    /// Unlike `get_next()`, the dequeued task is not marked as running.
+    ///
+    /// The check and the dequeue must be done without releasing the lock of
+    /// the run queue, so that the dequeued task is the one `pred` accepted.
+    ///
+    /// This is used only by `get_next_task_if()`, which runs on the primary
+    /// CPU (CPU 0). A scheduler whose tasks must never be taken that way
+    /// returns [`ConditionalNext::Empty`].
+    fn get_next_if(&self, pred: &dyn Fn(&Task) -> bool) -> ConditionalNext;
 
     /// Get the scheduler name.
     fn scheduler_name(&self) -> SchedulerType;
@@ -235,7 +254,7 @@ pub(crate) fn clustered_queued_cpu_mask() -> CpuSet {
 
 /// Get the next executable task.
 #[inline]
-pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
+pub(crate) fn get_next_task() -> Option<Arc<Task>> {
     let mut node = MCSNode::new();
     let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
 
@@ -247,7 +266,7 @@ pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
     if num_clustered_tasks > 0 {
         let task = PRIORITY_LIST[..get_num_clustered_schedulers()]
             .iter()
-            .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next(execution_ensured));
+            .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next());
 
         // The counter is decremented by the ClusteredTask::take() call inside
         // get_next() (Drop is a no-op once take() has run).
@@ -259,18 +278,102 @@ pub(crate) fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
     // Skip the clustered prefix: it was either just tried above and returned
     // None (the queue state cannot change in between because both `wake_task`
     // and `get_next_task` hold `GLOBAL_WAKE_GET_MUTEX`), or the counter was 0
-    // and its queues are empty. This also structurally guarantees that the
-    // `NUM_TASK_IN_QUEUE` decrement below never applies to a clustered task,
-    // which is counted by `NUM_CLUSTERED_TASKS_IN_QUEUE` instead.
-    let task = PRIORITY_LIST[get_num_clustered_schedulers()..]
+    // and its queues are empty.
+    PRIORITY_LIST[get_num_clustered_schedulers()..]
         .iter()
-        .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next(execution_ensured));
+        .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next())
+}
 
-    if task.is_some() {
-        crate::task::NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
+/// The result of [`Scheduler::get_next_if`].
+pub(crate) enum ConditionalNext {
+    /// The run queue has no executable task.
+    Empty,
+
+    /// The head of the run queue was rejected and is left in the queue.
+    Rejected,
+
+    /// The head of the run queue was accepted and dequeued.
+    Taken(Arc<Task>),
+}
+
+/// Dequeue the next executable task only if `pred` accepts it.
+///
+/// This examines the head of the run queues of the non-clustered schedulers
+/// in the order of their priorities, except that panicked tasks are never
+/// taken. If `pred` returns `false` for it, the run queues are left
+/// untouched, so the task keeps its position in the queue, and `false` is
+/// returned. The dequeued task is not marked as running.
+///
+/// If a task is dequeued, it is passed to `on_taken` and `true` is returned.
+///
+/// `pred` is called with `GLOBAL_WAKE_GET_MUTEX`, the lock of the run queue,
+/// and the lock of the task information held. `on_taken` is called with only
+/// `GLOBAL_WAKE_GET_MUTEX` held, so what `pred` observed under that mutex
+/// still holds, and a worker that takes the mutex afterwards sees the effect
+/// of `on_taken`.
+///
+/// This function must be called on the primary CPU, which can never dequeue
+/// a clustered task, so only the non-clustered schedulers are examined.
+pub(crate) fn get_next_task_if(
+    pred: impl Fn(&Task) -> bool,
+    on_taken: impl FnOnce(Arc<Task>),
+) -> bool {
+    let mut node = MCSNode::new();
+    let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+
+    for scheduler_type in &PRIORITY_LIST[get_num_clustered_schedulers()..] {
+        match get_scheduler(scheduler_type).get_next_if(&pred) {
+            ConditionalNext::Empty => (),
+            ConditionalNext::Rejected => return false,
+            ConditionalNext::Taken(task) => {
+                on_taken(task);
+                return true;
+            }
+        }
     }
 
-    task
+    false
+}
+
+/// The body of [`Scheduler::get_next_if`] for the schedulers whose run queue
+/// is a [`PriorityQueue`]. `task_of` returns the task of a queue entry.
+///
+/// Finished tasks at the head of the queue are discarded as `get_next()`
+/// does. The lock of the run queue must be held by the caller.
+fn take_head_if<T>(
+    queue: &mut PriorityQueue<T>,
+    task_of: impl Fn(&T) -> &Arc<Task>,
+    pred: &dyn Fn(&Task) -> bool,
+) -> ConditionalNext {
+    loop {
+        let Some(task) = queue.peek().map(|entry| task_of(entry).clone()) else {
+            return ConditionalNext::Empty;
+        };
+
+        let mut node = MCSNode::new();
+        let mut task_info = task.info.lock(&mut node);
+
+        if matches!(task_info.state, State::Terminated | State::Panicked) {
+            drop(task_info);
+            queue.pop();
+            NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+
+        if !pred(&task) {
+            return ConditionalNext::Rejected;
+        }
+
+        queue.pop();
+        NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
+
+        if task_info.state == State::Preempted {
+            task_info.need_preemption = false;
+        }
+
+        drop(task_info);
+        return ConditionalNext::Taken(task);
+    }
 }
 
 /// Get a scheduler.
@@ -282,8 +385,8 @@ pub(crate) fn get_scheduler(sched_type: &SchedulerType) -> &'static dyn Schedule
     match sched_type {
         SchedulerType::PrioritizedFIFO(_) => &prioritized_fifo::SCHEDULER,
         SchedulerType::PrioritizedRR(_) => &prioritized_rr::SCHEDULER,
-        SchedulerType::GEDF(_) => &gedf::SCHEDULER,
-        SchedulerType::ClusteredEDF(_, _) => &clustered_edf::SCHEDULER,
+        SchedulerType::EDF(_, _) => &edf::SCHEDULER,
+        SchedulerType::LLFT(_, _) => &llft::SCHEDULER,
         SchedulerType::Panicked => &panicked::SCHEDULER,
     }
 }
@@ -443,13 +546,19 @@ pub(crate) fn sleep_until_task(sleep_handler: Box<dyn FnOnce() + Send>, next: In
 /// If there are no sleeping tasks, this function returns `None`.
 pub fn wake_task() -> Option<Duration> {
     // Check whether each running task exceeds the time quantum.
+    let mut quantum_wait: Option<Duration> = None;
+
     if PREEMPTION_ENABLED {
         for cpu_id in 1..num_cpu() {
             if let Some(task_id) = get_current_task(cpu_id) {
                 if let Some(SchedulerType::PrioritizedRR(_)) =
                     get_scheduler_type_by_task_id(task_id)
                 {
-                    prioritized_rr::SCHEDULER.invoke_preemption_tick(cpu_id, task_id)
+                    let wait = prioritized_rr::SCHEDULER.invoke_preemption_tick(cpu_id, task_id);
+                    quantum_wait = match (quantum_wait, wait) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
                 }
             }
         }
@@ -458,5 +567,20 @@ pub fn wake_task() -> Option<Duration> {
     let mut node = MCSNode::new();
     let mut guard = SLEEPING.lock(&mut node);
     guard.wake_task();
-    guard.time_to_wait()
+
+    // A queued task may be waiting for a time quantum to expire. Nothing
+    // else wakes the primary CPU at that time, so do not sleep beyond it.
+    // If no task is queued, the next enqueue wakes the primary CPU.
+    //
+    // This is checked after `guard.wake_task()`: a sleep handler enqueues
+    // its task on this CPU, and `wake_cpu(0)` does nothing here, so such a
+    // task must be counted now.
+    if NUM_TASK_IN_QUEUE.load(Ordering::Relaxed) == 0 {
+        quantum_wait = None;
+    }
+
+    match (guard.time_to_wait(), quantum_wait) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }

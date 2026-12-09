@@ -50,18 +50,24 @@ pub type TaskResult = Result<(), Cow<'static, str>>;
 static TASKS: Mutex<Tasks> = Mutex::new(Tasks::new()); // Set of tasks.
 static RUNNING: [AtomicU32; NUM_MAX_CPU] = array![_ => AtomicU32::new(0); NUM_MAX_CPU]; // IDs of running tasks.
 pub(crate) static MAX_TASK_PRIORITY: u64 = (1 << 56) - 1; // Maximum task priority.
-#[cfg(target_pointer_width = "64")]
-pub(crate) static NUM_TASK_IN_QUEUE: AtomicU32 = AtomicU32::new(0); // Number of tasks in the queue.
+
+/// Total number of tasks in the queues of the non-clustered schedulers.
+/// Each of these schedulers increments it when it pushes a task to its queue
+/// and decrements it when it pops one, so it counts every path that calls
+/// `wake_task`, including the re-wakes that bypass `ArcWake::wake`.
+pub(crate) static NUM_TASK_IN_QUEUE: AtomicU32 = AtomicU32::new(0);
 
 /// Total number of tasks in the clustered schedulers' queues.
 /// Which CPUs those tasks are runnable on is tracked exactly by the run
 /// queues themselves; see `scheduler::clustered_queued_cpu_mask`.
 pub(crate) static NUM_CLUSTERED_TASKS_IN_QUEUE: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(target_pointer_width = "32")]
-pub(crate) static NUM_TASK_IN_QUEUE: AtomicU32 = AtomicU32::new(0); // Number of tasks in the queue.
-
 static PREEMPTION_REQUEST: [AtomicBool; NUM_MAX_CPU] =
+    array![_ => AtomicBool::new(false); NUM_MAX_CPU];
+
+/// Per-CPU record of the idle-time frequency request. See `is_idle_min_freq_requested()`.
+#[cfg(feature = "dvfs")]
+static IDLE_MIN_FREQ_REQUESTED: [AtomicBool; NUM_MAX_CPU] =
     array![_ => AtomicBool::new(false); NUM_MAX_CPU];
 
 /// Task has ID, future, information, and a reference to a scheduler.
@@ -85,17 +91,17 @@ impl Task {
     /// priority (scheduler priority, then task priority; see `PriorityInfo`).
     ///
     /// Equal priorities never preempt. Within a priority level the schedulers
-    /// are FIFO (PrioritizedFIFO, ClusteredEDF/GEDF on equal deadlines) or
+    /// are FIFO (PrioritizedFIFO, EDF on equal deadlines) or
     /// rotate by their own time quantum (PrioritizedRR), so a task woken while
     /// an equal-priority task is running waits in the run queue instead of
     /// displacing it.
     ///
     /// The one exception is the PrioritizedRR time quantum:
     /// `PrioritizedRRScheduler::invoke_preemption_tick` pushes the next
-    /// runnable task to the preemption-pending heap without a priority check,
-    /// and `preempt::do_preemption` lets such an equal-priority pending task
-    /// preempt a running PrioritizedRR task so that the quantum rotates tasks
-    /// of the same priority.
+    /// runnable task to the preemption-pending heap if its priority is at
+    /// least that of the running task, and `preempt::do_preemption` lets such
+    /// an equal-priority pending task preempt a running PrioritizedRR task so
+    /// that the quantum rotates tasks of the same priority.
     ///
     /// This is deliberately not `self > other`: [`Ord`] for `Task` breaks
     /// priority ties by task ID to give the preemption-pending heaps a total
@@ -165,21 +171,11 @@ impl ArcWake for Task {
             panicked = info.panicked;
         }
 
-        // Panicked tasks go to the global panicked scheduler, so always use the global counter.
-        // Non-panicked clustered tasks: counters are managed inside clustered_edf::wake_task.
-        // Non-panicked non-clustered tasks: increment the global counter here.
-        if panicked || self.cpu_set.is_none() {
-            NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Release);
-        }
-
         if panicked {
             scheduler::panicked::SCHEDULER.wake_task(self);
         } else {
             self.scheduler.wake_task(self);
         }
-
-        // Notify the primary CPU to wake up workers.
-        awkernel_lib::cpu::wake_cpu(0);
     }
 }
 
@@ -194,6 +190,9 @@ pub struct TaskInfo {
     pub(crate) need_preemption: bool,
     panicked: bool,
     pub(crate) dag_info: Option<DagInfo>,
+
+    #[cfg(feature = "dvfs")]
+    freq: Option<u64>,
 
     #[cfg(not(feature = "no_preempt"))]
     thread: Option<PtrWorkerThreadContext>,
@@ -258,8 +257,15 @@ impl TaskInfo {
     }
 
     #[inline(always)]
-    pub fn get_dag_info(&self) -> Option<DagInfo> {
-        self.dag_info.clone()
+    #[cfg(feature = "dvfs")]
+    pub fn update_freq(&mut self, freq: u64) {
+        self.freq = Some(freq);
+    }
+
+    #[inline(always)]
+    #[cfg(feature = "dvfs")]
+    pub fn get_freq(&self) -> Option<u64> {
+        self.freq
     }
 }
 
@@ -303,6 +309,7 @@ impl Tasks {
         scheduler: &'static dyn Scheduler,
         mut scheduler_type: SchedulerType,
         dag_info: Option<DagInfo>,
+        #[cfg(feature = "dvfs")] freq: Option<u64>,
     ) -> u32 {
         let mut id = self.candidate_id;
         loop {
@@ -314,7 +321,7 @@ impl Tasks {
             if let btree_map::Entry::Vacant(e) = self.id_to_task.entry(id) {
                 // Validate and normalise the CPU set before creating TaskInfo so that
                 // info.scheduler_type and task.cpu_set stay in sync.
-                let cpu_set = if let SchedulerType::ClusteredEDF(deadline, set) = scheduler_type {
+                let cpu_set = if let Some(set) = scheduler_type.cpu_set() {
                     // CPU 0 is the primary core and cannot run clustered tasks.
                     let masked = masked_workers(set, num_cpu());
                     let normalized = if masked.is_empty() {
@@ -329,7 +336,13 @@ impl Tasks {
                     } else {
                         masked
                     };
-                    scheduler_type = SchedulerType::ClusteredEDF(deadline, normalized);
+                    scheduler_type = match scheduler_type {
+                        SchedulerType::EDF(deadline, _) => SchedulerType::EDF(deadline, normalized),
+                        SchedulerType::LLFT(deadline, _) => {
+                            SchedulerType::LLFT(deadline, normalized)
+                        }
+                        other => other,
+                    };
                     Some(normalized)
                 } else {
                     None
@@ -345,6 +358,9 @@ impl Tasks {
                     need_preemption: false,
                     panicked: false,
                     dag_info,
+
+                    #[cfg(feature = "dvfs")]
+                    freq,
 
                     #[cfg(not(feature = "no_preempt"))]
                     thread: None,
@@ -412,17 +428,25 @@ pub fn spawn(
     future: impl Future<Output = TaskResult> + 'static + Send,
     sched_type: SchedulerType,
 ) -> u32 {
-    inner_spawn(name, future, sched_type, None)
+    inner_spawn(
+        name,
+        future,
+        sched_type,
+        None,
+        #[cfg(feature = "dvfs")]
+        None,
+    )
 }
 
 /// Spawn a detached task with DAG information.
 /// This function is similar to `spawn` but automatically sets DAG information
-/// for the task, which is useful for DAG-based schedulers like GEDF.
+/// for the task, which is useful for DAG-based schedulers like EDF.
 ///
 /// # Example
 ///
 /// ```ignore
 /// use awkernel_async_lib::{scheduler::SchedulerType, task, dag::{create_dag, add_node_with_topic_edges_public, set_relative_deadline_public}};
+/// use awkernel_lib::cpu::CpuSet;
 /// use core::time::Duration;
 /// let dag = create_dag();
 /// let sink_node_idx = add_node_with_topic_edges_public(&dag, &[], &[]);
@@ -431,7 +455,7 @@ pub fn spawn(
 /// let task_id = task::spawn_with_dag_info(
 ///     "dag task".into(),
 ///     async { Ok(()) },
-///     SchedulerType::GEDF(0),
+///     SchedulerType::EDF(0, CpuSet::all()),
 ///     DagInfo { dag_id: 1, node_id: 0 }
 /// );
 /// ```
@@ -441,7 +465,24 @@ pub fn spawn_with_dag_info(
     sched_type: SchedulerType,
     dag_info: DagInfo,
 ) -> u32 {
-    inner_spawn(name, future, sched_type, Some(dag_info))
+    inner_spawn(
+        name,
+        future,
+        sched_type,
+        Some(dag_info),
+        #[cfg(feature = "dvfs")]
+        None,
+    )
+}
+
+#[cfg(feature = "dvfs")]
+pub fn spawn_with_freq(
+    name: Cow<'static, str>,
+    future: impl Future<Output = TaskResult> + 'static + Send,
+    sched_type: SchedulerType,
+    freq: u64,
+) -> u32 {
+    inner_spawn(name, future, sched_type, None, Some(freq))
 }
 
 pub fn inner_spawn(
@@ -449,6 +490,7 @@ pub fn inner_spawn(
     future: impl Future<Output = TaskResult> + 'static + Send,
     sched_type: SchedulerType,
     dag_info: Option<DagInfo>,
+    #[cfg(feature = "dvfs")] freq: Option<u64>,
 ) -> u32 {
     if let SchedulerType::PrioritizedFIFO(p) | SchedulerType::PrioritizedRR(p) = sched_type {
         if p > HIGHEST_PRIORITY {
@@ -464,7 +506,15 @@ pub fn inner_spawn(
 
     let mut node = MCSNode::new();
     let mut tasks = TASKS.lock(&mut node);
-    let id = tasks.spawn(name, future.fuse(), scheduler, sched_type, dag_info);
+    let id = tasks.spawn(
+        name,
+        future.fuse(),
+        scheduler,
+        sched_type,
+        dag_info,
+        #[cfg(feature = "dvfs")]
+        freq,
+    );
     let task = tasks.id_to_task.get(&id).cloned();
     drop(tasks);
 
@@ -498,18 +548,17 @@ pub fn set_current_task(cpu_id: usize, task_id: u32) {
 }
 
 #[inline(always)]
-fn get_next_task(execution_ensured: bool) -> Option<Arc<Task>> {
+fn get_next_task() -> Option<Arc<Task>> {
     #[cfg(not(feature = "no_preempt"))]
     {
         if let Some(next) = preempt::get_next_task() {
-            if execution_ensured {
-                set_current_task(awkernel_lib::cpu::cpu_id(), next.id);
-            }
+            // `do_preemption` has already marked this task as running.
+            set_current_task(awkernel_lib::cpu::cpu_id(), next.id);
             return Some(next);
         }
     }
 
-    scheduler::get_next_task(execution_ensured)
+    scheduler::get_next_task()
 }
 
 #[cfg(feature = "perf")]
@@ -1242,6 +1291,34 @@ pub mod perf {
     }
 }
 
+/// Return `true` if `cpu_id` succeeded in requesting the minimum frequency
+/// when it last went idle and has not run a task since then.
+#[cfg(feature = "dvfs")]
+pub fn is_idle_min_freq_requested(cpu_id: usize) -> bool {
+    IDLE_MIN_FREQ_REQUESTED[cpu_id].load(Ordering::Relaxed)
+}
+
+/// Set the CPU frequency requested by the task to run next.
+/// A task without an explicit request runs at the maximum frequency.
+/// This also resets the record of the idle-time request of this CPU.
+#[cfg(feature = "dvfs")]
+fn apply_task_freq(cpu_id: usize, freq: Option<u64>) {
+    IDLE_MIN_FREQ_REQUESTED[cpu_id].store(false, Ordering::Relaxed);
+
+    match freq {
+        Some(f) => {
+            if let Err(e) = awkernel_lib::dvfs::set_cpu_freq_clamped(f) {
+                log::error!("CPU#{cpu_id}: failed to set the frequency to {f} Hz: {e}");
+            }
+        }
+        None => {
+            if let Err(e) = awkernel_lib::dvfs::set_max_cpu_freq() {
+                log::error!("CPU#{cpu_id}: failed to set the frequency to max: {e}");
+            }
+        }
+    }
+}
+
 pub fn run_main() {
     loop {
         #[cfg(feature = "perf")]
@@ -1255,7 +1332,7 @@ pub fn run_main() {
             }
         }
 
-        if let Some(task) = get_next_task(true) {
+        if let Some(task) = get_next_task() {
             PREEMPTION_REQUEST[cpu_id].store(false, Ordering::Relaxed);
 
             #[cfg(not(feature = "no_preempt"))]
@@ -1274,7 +1351,14 @@ pub fn run_main() {
                     perf::start_context_switch_main();
 
                     info.update_last_executed();
+
+                    #[cfg(feature = "dvfs")]
+                    let freq = info.get_freq();
+
                     drop(info);
+
+                    #[cfg(feature = "dvfs")]
+                    apply_task_freq(cpu_id, freq);
 
                     unsafe { preempt::yield_and_pool(ctx) };
 
@@ -1305,6 +1389,9 @@ pub fn run_main() {
                     continue;
                 }
 
+                #[cfg(feature = "dvfs")]
+                let freq;
+
                 {
                     let mut node = MCSNode::new();
                     let mut info = task.info.lock(&mut node);
@@ -1315,7 +1402,15 @@ pub fn run_main() {
                     }
 
                     info.update_last_executed();
+
+                    #[cfg(feature = "dvfs")]
+                    {
+                        freq = info.get_freq();
+                    }
                 }
+
+                #[cfg(feature = "dvfs")]
+                apply_task_freq(cpu_id, freq);
 
                 // Use the primary memory allocator.
                 #[cfg(not(feature = "std"))]
@@ -1323,8 +1418,8 @@ pub fn run_main() {
                     awkernel_lib::heap::TALLOC.use_primary_cpu_id(cpu_id)
                 };
 
-                // This is unnecessary if the task is scheduled by PrioritizedFIFO. This remains for other schedulers.
-                RUNNING[cpu_id].store(task.id, Ordering::Relaxed);
+                // `get_next_task()` has already stored the task ID.
+                debug_assert_eq!(RUNNING[cpu_id].load(Ordering::Relaxed), task.id);
 
                 // Invoke a task.
                 catch_unwind(|| {
@@ -1410,8 +1505,29 @@ pub fn run_main() {
                 }
             }
         } else {
+            // A waker that read this CPU as busy can pin a task here after the
+            // re-wake at the top of the loop. While this CPU runs no task, the
+            // preemption IPI can leave that task pinned, so re-wake it instead
+            // of sleeping. `get_next_task` took `GLOBAL_WAKE_GET_MUTEX`, so this
+            // check sees the pin of every such waker.
+            if scheduler::PREEMPTION_ENABLED && scheduler::peek_preemption_pending(cpu_id).is_some()
+            {
+                continue;
+            }
+
             #[cfg(feature = "perf")]
             perf::start_idle();
+
+            // No runnable task. Lower the frequency to the minimum while idle,
+            // and record the result.
+            #[cfg(feature = "dvfs")]
+            {
+                let result = awkernel_lib::dvfs::set_min_cpu_freq();
+                if let Err(e) = &result {
+                    log::error!("CPU#{cpu_id}: failed to set the frequency to min: {e}");
+                }
+                IDLE_MIN_FREQ_REQUESTED[cpu_id].store(result.is_ok(), Ordering::Relaxed);
+            }
 
             awkernel_lib::cpu::sleep_cpu(None);
         }
@@ -1503,18 +1619,6 @@ pub fn get_task(task_id: u32) -> Option<Arc<Task>> {
     let mut node = MCSNode::new();
     let tasks = TASKS.lock(&mut node);
     tasks.id_to_task.get(&task_id).cloned()
-}
-
-#[inline(always)]
-pub fn get_last_executed_by_task_id(task_id: u32) -> Option<awkernel_lib::time::Instant> {
-    let mut node = MCSNode::new();
-    let tasks = TASKS.lock(&mut node);
-
-    tasks.id_to_task.get(&task_id).map(|task| {
-        let mut node = MCSNode::new();
-        let info = task.info.lock(&mut node);
-        info.get_last_executed()
-    })
 }
 
 #[inline(always)]

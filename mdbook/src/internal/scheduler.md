@@ -9,13 +9,33 @@ pub(crate) trait Scheduler {
     fn wake_task(&self, task: Arc<Task>);
 
     /// Get the next executable task.
+    /// The dequeued task is marked as running on the calling CPU.
     fn get_next(&self) -> Option<Arc<Task>>;
+
+    /// Dequeue the task at the head of the run queue, but only if `pred`
+    /// accepts it. A rejected task stays at the head of the run queue.
+    /// Unlike `get_next()`, the dequeued task is not marked as running.
+    ///
+    /// The check and the dequeue must be done without releasing the lock of
+    /// the run queue, so that the dequeued task is the one `pred` accepted.
+    ///
+    /// This is used only by `get_next_task_if()`, which runs on the primary
+    /// CPU (CPU 0). A scheduler whose tasks must never be taken that way
+    /// returns [`ConditionalNext::Empty`].
+    fn get_next_if(&self, pred: &dyn Fn(&Task) -> bool) -> ConditionalNext;
 
     /// Get the scheduler name.
     fn scheduler_name(&self) -> SchedulerType;
 
     #[allow(dead_code)] // TODO: to be removed
     fn priority(&self) -> u8;
+
+    /// The set of CPUs that have at least one queued task eligible to run on
+    /// them. Non-clustered schedulers use the default (empty) implementation;
+    /// clustered schedulers must override it.
+    fn queued_cpu_mask(&self) -> CpuSet {
+        CpuSet::empty()
+    }
 }
 ```
 
@@ -30,8 +50,8 @@ There are several functions regarding the scheduler in [awkernel_async_lib/src/s
 
 ```rust
 pub enum SchedulerType {
-    ClusteredEDF(u64, CpuSet), // relative deadline and CPU affinity set
-    GEDF(u64),                 // relative deadline
+    EDF(u64, CpuSet), // relative deadline and CPU affinity set
+    LLFT(u64, CpuSet), // relative deadline and CPU affinity set
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
@@ -63,34 +83,50 @@ Some schedulers are implemented under the folder [awkernel_async_lib/src/schedul
 
 ```shell
 $ ls awkernel_async_lib/src/scheduler
-> clustered_edf.rs  gedf.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
+> clustered.rs  llft.rs  edf.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
 ```
 
 A scheduler can be implemented by implementing `Scheduler` Trait.
 Each scheduler must be registered in the following three locations.
 `fn get_next_task()`, `fn get_scheduler(sched_type: &SchedulerType)` and `pub enum SchedulerType`.
 
-### ClusteredEDF Scheduler
+### EDF Scheduler
 
-The Clustered Earliest Deadline First (ClusteredEDF) scheduler is implemented in [clustered_edf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/clustered_edf.rs). This scheduler is an EDF variant that restricts each task to a set of CPU cores (a cluster), specified as a `CpuSet` bitmask. Pinning a task to a single core (partitioned scheduling) is the special case of a one-bit `CpuSet`.
+The Earliest Deadline First (EDF) scheduler is implemented in [edf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/edf.rs). This scheduler restricts each task to a set of CPU cores (a cluster), specified as a `CpuSet` bitmask. A one-bit `CpuSet` pins a task to a single core (partitioned EDF), and `CpuSet::all()` lets it run on every worker core (global EDF).
 
 The scheduler holds a single affinity-aware priority queue, [`AffinityBTreeQueue`](https://crates.io/crates/affinity_btree_queue), backed by an augmented B-tree. Each entry carries `(priority, affinity, task)`, where the priority is the pair `(absolute_deadline, wake_time)`; smaller values dequeue first, so tasks are ordered by earliest deadline with wake time as a tie-breaker. Every B-tree node stores the OR of the affinities in its subtree, which lets `pop_for_cpu(cpu)` find the earliest-deadline task runnable on `cpu` in logarithmic time while skipping subtrees with no eligible entry.
 
-When a task is enqueued via `wake_task()`, the scheduler reads the `SchedulerType::ClusteredEDF(relative_deadline, cpu_set)` attached to the task and calculates the absolute deadline as `uptime + relative_deadline`. If the task is part of a DAG, `calculate_and_update_dag_deadline()` (shared with the GEDF scheduler) is used instead to propagate deadlines through the DAG. The task is then pushed into the queue with its `cpu_set` as the affinity mask. Preemption is handled via `invoke_preemption()`: if no core in the set is idle and the task is not already running, the core running the lowest-priority task among the set is chosen, and an IPI is sent to it when the newly enqueued task has an earlier deadline than the task currently running (or pending preemption) on that core.
+EDF defines its ordering in `edf.rs` and uses the affinity queue and preemption implementation in `clustered.rs`. `SchedulerType::EDF(relative_deadline, cpu_set)` uses `uptime + relative_deadline` for standalone tasks and delegates DAG tasks to `calculate_and_update_dag_deadline()`.
+
+The scheduler uses that same deadline for the queue key and for `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`, so an earlier deadline gives a higher priority. `invoke_preemption()` handles preemption. If the task is already running, the scheduler does not preempt. Otherwise, the scheduler chooses the core running the lowest-priority task among the busy cores of the set. If the new task has a higher priority than the task running (or pending preemption) on that core, the scheduler sends an IPI to it. In that case, the scheduler pins the new task to the preemption-pending heap of that core and does not push it into the queue. If the scheduler sends no IPI, it pushes the task into the queue with its `cpu_set` as the affinity mask. One such case is a set with no busy core. Against another EDF task, a higher priority means an earlier deadline. An EDF task preempts a task of a lower-priority scheduler whatever its deadline.
+
+An idle core in the set does not stop the preemption. A task queued before or after the new task can take the idle core first. Also, a sleeping core runs a queued task only after the primary CPU wakes it. The cost is that the preemption can be unneeded, and the preempted task waits for the primary CPU to wake a sleeping core. If the set of the preempted task holds no idle core, the preempted task waits for its own core while the idle core stays idle.
 
 `get_next()` pops the earliest-deadline task whose `cpu_set` contains the calling CPU (`pop_for_cpu`), so a task is only ever dequeued by a core within its set. This guarantees CPU affinity. CPU 0 (the primary core) is always excluded from `cpu_set` when a task is spawned. The `cpu_set` is normalized at spawn time by removing CPU 0 and out-of-range bits; if this leaves the set empty (for example an empty set, or one naming only CPU 0 or out-of-range cores), the task is not rejected but falls back to all worker cores (`1..num_cpu()`) with a warning.
 
 Bookkeeping for sleeping workers uses two pieces of state. A single global counter (`NUM_CLUSTERED_TASKS_IN_QUEUE`) tracks how many tasks are queued across all clustered schedulers; it is maintained by the `ClusteredTask` RAII wrapper (incremented on enqueue, decremented exactly once on dequeue or drop) and lets `get_next_task()` skip the clustered schedulers entirely when it is zero. The per-CPU information — which CPUs actually have an eligible task queued — is not duplicated in counters: it is read directly from the run queue, whose B-tree root already maintains the OR of all queued affinities (`affinity_mask()`, O(1)). `wake_workers()` obtains this set via `Scheduler::queued_cpu_mask()` (unioned over all clustered schedulers by `clustered_queued_cpu_mask()`) and wakes exactly the cores that have an eligible clustered task.
 
-A new clustered scheduler must (1) wrap its queue entries in `ClusteredTask`, (2) implement `Scheduler::queued_cpu_mask()`, and (3) be placed in the clustered prefix of `PRIORITY_LIST` and matched by `SchedulerType::is_clustered()`; the prefix requirement is enforced at compile time.
+A new clustered scheduler should use `ClusteredScheduler<O>` for the affinity-aware queue, `ClusteredTask` queue accounting, and `queued_cpu_mask()` implementation, and implement `ClusteredOrdering` to provide its scheduler type and ready-task ordering.
+It must still be placed in the clustered prefix of `PRIORITY_LIST` and matched by `SchedulerType::is_clustered()`; the prefix requirement is enforced at compile time.
 
-### GEDF Scheduler
+### Least Latest Finish Time (LLFT) Scheduler
 
-The Global Earliest Deadline First (GEDF) scheduler is implemented in [gedf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs). This scheduler implements a real-time scheduling algorithm that prioritizes tasks based on their absolute deadlines.
+The Least Latest Finish Time (LLFT) scheduler is implemented in [llft.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/llft.rs).
+`SchedulerType::LLFT(relative_deadline, cpu_set)` schedules the **earliest** estimated
+latest finish first. LLFT and EDF share the clustered queue and preemption implementation
+in `clustered.rs`, but each has its own `ClusteredScheduler` instance and separate queue.
+They use the same affinity normalization and wake-time tie-breaker. EDF has higher
+scheduler priority; it wins when both policies have runnable work on the same worker.
 
-The scheduler maintains a `BinaryHeap<GEDFTask>` as its run queue, where tasks are ordered by their absolute deadlines. When a task is enqueued via `wake_task()`, the scheduler calculates the absolute deadline by adding the relative deadline (specified in `SchedulerType::GEDF(relative_deadline)`) to the current uptime. The task's priority is updated using `MAX_TASK_PRIORITY - absolute_deadline` to ensure proper inter-scheduler priority comparison.
+For a released DAG job, the ordering key is its source tick target plus the node's
+validated `TimingInfo::latest_finish()` offset, converted to microseconds by truncation.
+The real job deadline is still stored in task information and remains the source release
+plus the sink deadline, as in EDF. Overlapping jobs use the release of the job that the
+node is processing. Standalone tasks use wake time plus their configured relative
+deadline for both ordering and the real deadline.
 
-The `GEDFTask` struct implements custom ordering where tasks are compared first by absolute deadline (earlier deadlines have higher priority), and then by wake time for tie-breaking. The scheduler supports preemption through the `invoke_preemption()` method, which sends IPIs to target CPUs when a task with an earlier deadline arrives and can preempt currently running tasks.
+A DAG wake without a released job or valid timing, or whose latest-finish key cannot be
+represented, falls back to its real deadline as the ordering key.
 
 ### PrioritizedFIFO Scheduler
 
@@ -106,7 +142,7 @@ The PrioritizedRR (Prioritized Round Robin) scheduler is implemented in [priorit
 
 The scheduler maintains a `PriorityQueue<PrioritizedRRTask>` similar to PrioritizedFIFO, but adds time quantum management with a default interval of 4ms (4,000 microseconds). The scheduler provides two preemption mechanisms: `invoke_preemption_wake()` for priority-based preemption when tasks are awakened, and `invoke_preemption_tick()` for time quantum-based preemption.
 
-The `invoke_preemption_tick()` method is called periodically on primary CPU to check if the currently running task has exceeded its time quantum. It compares the elapsed execution time against the configured interval and triggers preemption by sending an IPI if the quantum is exceeded. The task pushed by the tick usually has the same priority as the running one; `do_preemption()` lets such an equal-priority pending task preempt a running PrioritizedRR task, which is the only case where equal priority preempts.
+The `invoke_preemption_tick()` method is called periodically on primary CPU to check if the currently running task has exceeded its time quantum. It compares the elapsed execution time against the configured interval. If the quantum is exceeded, it peeks at the next runnable task and dequeues it only if its priority is at least that of the running task; it then triggers preemption by sending an IPI. The task pushed by the tick usually has the same priority as the running one; `do_preemption()` lets such an equal-priority pending task preempt a running PrioritizedRR task, which is the only case where equal priority preempts. A lower-priority task stays in the run queue and keeps its position, and the quantum of the running task is restarted, as it is when the run queues are empty. Panicked tasks are never taken by the tick. While a preemption requested earlier is still pending on that CPU, the tick dequeues nothing and only sends the IPI again. The tick returns the time until the quantum expires, and the primary CPU does not sleep beyond it while a task is queued.
 
 ### Panicked Scheduler
 

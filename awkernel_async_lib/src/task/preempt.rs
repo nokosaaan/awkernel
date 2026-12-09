@@ -164,11 +164,13 @@ unsafe fn do_preemption() {
         // path requires a strictly higher priority (`Task::preempts`), so a
         // pending task of equal priority can only come from
         // `PrioritizedRRScheduler::invoke_preemption_tick`, which pushes the
-        // next runnable task without a priority check when the quantum of
-        // the running task has expired. Let it through when the running task
+        // next runnable task when the quantum of the running task has
+        // expired and that task does not have a lower priority than the
+        // running one. Let it through when the running task
         // is PrioritizedRR so that the quantum rotates equal-priority tasks.
-        // `PriorityInfo` includes the scheduler priority, so equal priority
-        // implies that `next` is a PrioritizedRR task too.
+        // `PriorityInfo` includes the scheduler priority, and the tick never
+        // pushes a panicked task, so equal priority implies that `next` is a
+        // PrioritizedRR task too.
         let quantum_rotation = !current_task.preempts(&next)
             && matches!(
                 current_task.scheduler_name(),
@@ -187,6 +189,31 @@ unsafe fn do_preemption() {
     let mut moved_preemption_pending = move_preemption_pending(cpu_id).unwrap();
     next = moved_preemption_pending.pop().unwrap(); // Use latest highest priority task.
 
+    // Mark `next` as running before it becomes visible as the running task,
+    // as `Scheduler::get_next()` does. `next` resumes either on its own
+    // thread or on a new thread via `NEXT_TASK`, and neither path passes
+    // through `Scheduler::get_next()`.
+    //
+    // Also start the time quantum of `next` here: `run_main` updates the
+    // time only after a new thread has started, and a stale time would let
+    // `invoke_preemption_tick` rotate `next` out before it runs.
+    {
+        let mut node = MCSNode::new();
+        let mut task_info = next.info.lock(&mut node);
+
+        if !matches!(
+            task_info.state,
+            super::State::Terminated | super::State::Panicked
+        ) {
+            if task_info.state == super::State::Preempted {
+                task_info.need_preemption = false;
+            }
+            task_info.state = super::State::Running;
+        }
+
+        task_info.update_last_executed();
+    }
+
     set_current_task(cpu_id, next.id);
 
     // Re-wake the remaining all preemption-pending tasks with lower priorities than `next`.
@@ -203,11 +230,23 @@ unsafe fn do_preemption() {
         current_task.clone()
     };
 
+    #[cfg(feature = "dvfs")]
+    let freq;
+
     if let Some(next_thread) = {
         let mut node = MCSNode::new();
         let mut task_info = next.info.lock(&mut node);
+
+        #[cfg(feature = "dvfs")]
+        {
+            freq = task_info.get_freq();
+        }
+
         task_info.take_preempt_context()
     } {
+        #[cfg(feature = "dvfs")]
+        super::apply_task_freq(cpu_id, freq);
+
         // If the next task is a preempted task, yield to it.
         yield_preempted_and_wake_task(current_task, next_thread);
     } else {
@@ -226,6 +265,20 @@ unsafe fn do_preemption() {
         } else {
             // failed to create thread.
             log::warn!("failed to create a worker thread.");
+
+            // `next` does not run. `current_task` keeps running on this CPU,
+            // so revert the state of `next` and the running task ID.
+            // `next` had no preemption context, so it was `Runnable`.
+            {
+                let mut node = MCSNode::new();
+                let mut task_info = next.info.lock(&mut node);
+                if task_info.state == super::State::Running {
+                    task_info.state = super::State::Runnable;
+                }
+            }
+
+            set_current_task(cpu_id, current_task_id);
+
             next.scheduler.wake_task(next);
             return;
         };

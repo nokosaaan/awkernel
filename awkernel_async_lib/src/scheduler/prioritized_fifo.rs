@@ -2,16 +2,19 @@
 
 use core::cmp::max;
 
-use super::{Scheduler, SchedulerType, Task};
+use super::{take_head_if, ConditionalNext, Scheduler, SchedulerType, Task};
 use crate::scheduler::{
     peek_preemption_pending, push_preemption_pending, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
 };
-use crate::task::{get_task, get_tasks_running, set_current_task, set_need_preemption};
+use crate::task::{
+    get_task, get_tasks_running, set_current_task, set_need_preemption, NUM_TASK_IN_QUEUE,
+};
 use crate::{scheduler::get_priority, task::State};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use awkernel_lib::priority_queue::PriorityQueue;
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
+use core::sync::atomic::Ordering;
 
 pub struct PrioritizedFIFOScheduler {
     data: Mutex<Option<PrioritizedFIFOData>>, // Run queue.
@@ -59,10 +62,17 @@ impl Scheduler for PrioritizedFIFOScheduler {
                     _priority: priority,
                 },
             );
+            NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
+            drop(data);
+
+            // Every enqueue goes through this function, including the re-wakes
+            // that bypass `ArcWake::wake`, so notify the primary CPU here to
+            // wake an idle worker.
+            awkernel_lib::cpu::wake_cpu(0);
         }
     }
 
-    fn get_next(&self, execution_ensured: bool) -> Option<Arc<Task>> {
+    fn get_next(&self) -> Option<Arc<Task>> {
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
 
@@ -75,6 +85,7 @@ impl Scheduler for PrioritizedFIFOScheduler {
         loop {
             // Pop a task from the run queue.
             let task = data.queue.pop()?;
+            NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
 
             // Make the state of the task Running.
             {
@@ -88,13 +99,21 @@ impl Scheduler for PrioritizedFIFOScheduler {
                 if task_info.state == State::Preempted {
                     task_info.need_preemption = false;
                 }
-                if execution_ensured {
-                    task_info.state = State::Running;
-                    set_current_task(awkernel_lib::cpu::cpu_id(), task.task.id);
-                }
+                task_info.state = State::Running;
+                set_current_task(awkernel_lib::cpu::cpu_id(), task.task.id);
             }
 
             return Some(task.task);
+        }
+    }
+
+    fn get_next_if(&self, pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
+        let mut node = MCSNode::new();
+        let mut data = self.data.lock(&mut node);
+
+        match (*data).as_mut() {
+            Some(data) => take_head_if(&mut data.queue, |entry| &entry.task, pred),
+            None => ConditionalNext::Empty,
         }
     }
 
