@@ -53,6 +53,10 @@ prioritized_fifo = []
 vfed = []
 laxity = []
 dagfluid = []
+# Plain global EDF over the DAG pool with no admission test (the GEDF of the
+# RTNS/ECRTS paper's response-time evaluation). Mutually exclusive with the
+# policies above.
+gedf = []
 # DAG-Fluid with event-driven per-core dispatch (③) instead of the default
 # time-driven one (①).
 dagfluid_event = ["dagfluid", "awkernel_async_lib/dagfluid_event"]

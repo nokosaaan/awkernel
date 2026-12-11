@@ -14,6 +14,7 @@
 //!   enabled-check may at worst leave one torn event at the tail.
 
 mod compact;
+pub mod overhead;
 
 use crate::atomic_u64::AtomicU64;
 use alloc::vec::Vec;
@@ -391,6 +392,8 @@ pub fn start() {
         idx.store(0, Ordering::Relaxed);
     }
 
+    overhead::reset(n);
+
     CAL_START_TSC.store(awkernel_lib::delay::cpu_counter(), Ordering::Relaxed);
     CAL_START_US.store(awkernel_lib::delay::uptime(), Ordering::Relaxed);
 
@@ -743,6 +746,10 @@ pub fn dump_to_console() {
             d(2)
         ));
     }
+
+    // TRACE_OVH,<cpu>,<C|M|P|Q>,... -- per-event scheduling-path overheads
+    // (see `overhead`).
+    overhead::dump(awkernel_lib::cpu::num_cpu());
 
     console::print("TRACE_END\r\n");
 }

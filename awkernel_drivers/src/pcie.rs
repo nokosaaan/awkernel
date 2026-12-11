@@ -1130,15 +1130,10 @@ impl PCIeInfo {
         // Class-based detection runs before vendor matching so that USB host
         // controllers are handled regardless of which silicon vendor made them.
         #[cfg(feature = "xhci")]
-        if matches!(self.pcie_class, pcie_class::PCIeClass::SerialBusController) {
-            let cls = self
-                .config_space
-                .read_u32(registers::CLASS_CODE_REVISION_ID);
-            let sub_class = ((cls >> 16) & 0xff) as u8;
-            let prog_if = ((cls >> 8) & 0xff) as u8;
-            if sub_class == 0x03 && prog_if == 0x30 {
-                return usb::attach(self);
-            }
+        if matches!(self.pcie_class, pcie_class::PCIeClass::SerialBusController)
+            && usb::is_xhci(&self)
+        {
+            return usb::attach(self);
         }
 
         match self.vendor {

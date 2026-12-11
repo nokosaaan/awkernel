@@ -26,9 +26,13 @@ use awkernel_async_lib::{
     all(feature = "vfed", feature = "laxity"),
     all(feature = "vfed", feature = "dagfluid"),
     all(feature = "laxity", feature = "dagfluid"),
+    all(
+        feature = "gedf",
+        any(feature = "vfed", feature = "laxity", feature = "dagfluid")
+    ),
 ))]
 compile_error!(
-    "features \"vfed\", \"laxity\", and \"dagfluid\" select mutually exclusive admission policies"
+    "features \"vfed\", \"laxity\", \"dagfluid\", and \"gedf\" select mutually exclusive admission policies"
 );
 
 /// Represents errors related to the number of links for a node.
@@ -73,7 +77,12 @@ pub(crate) enum BuildDagError {
     VFedSchedulerTypeMissing(u32),
     /// Federated build: `build_dag` was called without the assignment the
     /// batch admission (`federated::admit_batch`) should have decided.
-    #[cfg(not(any(feature = "vfed", feature = "laxity", feature = "dagfluid")))]
+    #[cfg(not(any(
+        feature = "vfed",
+        feature = "laxity",
+        feature = "dagfluid",
+        feature = "gedf"
+    )))]
     FederatedNotAdmitted(u32),
 }
 
@@ -88,7 +97,12 @@ impl core::fmt::Display for BuildDagError {
                 f,
                 "DAG#{dag_id}: vfed admitted it but produced no SchedulerType"
             ),
-            #[cfg(not(any(feature = "vfed", feature = "laxity", feature = "dagfluid")))]
+            #[cfg(not(any(
+                feature = "vfed",
+                feature = "laxity",
+                feature = "dagfluid",
+                feature = "gedf"
+            )))]
             BuildDagError::FederatedNotAdmitted(dag_id) => write!(
                 f,
                 "DAG#{dag_id}: no federated batch-admission decision for this DAG"
@@ -1277,7 +1291,7 @@ async fn build_dag_impl(
     // Federated already read both from the same nodes in `run()`'s batch
     // admission; they are still fetched above so a DAG missing either is
     // rejected with the same `DagError::MissingTiming` error on every build.
-    #[cfg(not(any(feature = "laxity", feature = "dagfluid")))]
+    #[cfg(not(any(feature = "laxity", feature = "dagfluid", feature = "gedf")))]
     let _ = (period, relative_deadline);
 
     // Federated: the decision was already made for the whole task set by
@@ -1285,7 +1299,7 @@ async fn build_dag_impl(
     // batch algorithms -- high-density DAGs first, then partitioning of the
     // rest -- so admitting DAGs one at a time in file order would not be
     // the same algorithm); this only reads that decision back.
-    #[cfg(not(any(feature = "laxity", feature = "dagfluid")))]
+    #[cfg(not(any(feature = "laxity", feature = "dagfluid", feature = "gedf")))]
     let sched_type = {
         let assignment =
             _federated_assignment.ok_or(BuildDagError::FederatedNotAdmitted(dag_id))?;
@@ -1408,6 +1422,31 @@ async fn build_dag_impl(
             log::warn!("DAG#{dag_id}: cannot register its DAG-Fluid job template: {e:?}");
             return Err(AdmissionError::NoFeasibleAllocation.into());
         }
+        sched_type
+    };
+
+    // Plain global EDF ("GEDF" of the RTNS/ECRTS paper): no admission test
+    // and no node-level priority. Every DAG is built, so an overloaded task
+    // set shows up as deadline misses at run time instead of as a rejection.
+    //
+    // Work-conserving over every worker core, the regular-pool core
+    // included: `EDF` is a clustered scheduler, so its dispatch is gated only
+    // by the task's `CpuSet` (not by `pool::is_dag_pool_core`), and it does
+    // not reserve its cores (`task::reserves_cpus`), so regular tasks still
+    // run on the regular-pool core whenever no DAG node is ready there. This
+    // is the journal (x86_64) setting: CPU 0 releases, every other logical
+    // CPU runs DAG nodes, as the Linux baseline's global SCHED_DEADLINE does.
+    #[cfg(feature = "gedf")]
+    let sched_type = {
+        let sched_type = SchedulerType::EDF(
+            relative_deadline,
+            awkernel_lib::cpu::all_workers(awkernel_lib::cpu::num_cpu()),
+        );
+        log::info!(
+            "DAG#{dag_id}: admitted (gedf, no admission test) volume={} critical_path={} period={period} relative_deadline={relative_deadline} -> {sched_type:?}",
+            stats.volume,
+            stats.critical_path
+        );
         sched_type
     };
 

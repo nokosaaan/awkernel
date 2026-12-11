@@ -436,6 +436,12 @@ pub struct Dag {
 
     #[cfg(feature = "perf")]
     response_info: Mutex<ResponseInfo>,
+
+    /// `next_release_time` in nanoseconds, for the release-to-enqueue
+    /// samples (`task::trace::overhead`, kind `Q`): microseconds are too
+    /// coarse for a latency of a few microseconds.
+    #[cfg(feature = "perf")]
+    next_release_ns: crate::atomic_u64::AtomicU64,
 }
 
 impl Dag {
@@ -783,6 +789,12 @@ impl Dag {
     fn set_next_release_time(&self, target: Instant) {
         let release_time = target.uptime().as_micros() as u64;
 
+        #[cfg(feature = "perf")]
+        self.next_release_ns.store(
+            u64::try_from(target.uptime().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+
         #[cfg(target_pointer_width = "64")]
         self.next_release_time
             .store(release_time, Ordering::Release);
@@ -863,6 +875,23 @@ impl Dag {
                     absolute_deadline: release_time + relative_deadline_us,
                 };
                 jobs.insert(job, job_info);
+
+                // Release to enqueue: this runs in the scheduler's
+                // `wake_task`, right before the source node is pushed to the
+                // run queue.
+                #[cfg(feature = "perf")]
+                if crate::task::trace::overhead::is_recording() {
+                    crate::task::trace::overhead::record(
+                        crate::task::trace::overhead::OverheadSample {
+                            kind: crate::task::trace::overhead::OVH_RELEASE_ENQUEUE,
+                            id: self.id,
+                            aux: job,
+                            v0: self.next_release_ns.load(Ordering::Acquire),
+                            v1: awkernel_lib::delay::uptime_nano() as u64,
+                        },
+                    );
+                }
+
                 return JobTimingSnapshot {
                     job: Some(job_info),
                     timing,
@@ -1121,6 +1150,8 @@ impl Dags {
 
                     #[cfg(feature = "perf")]
                     response_info: Mutex::new(ResponseInfo::new()),
+                    #[cfg(feature = "perf")]
+                    next_release_ns: crate::atomic_u64::AtomicU64::new(u64::MAX),
                 });
 
                 e.insert(dag.clone());

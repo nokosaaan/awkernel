@@ -139,6 +139,9 @@ rd_gen_vfed = ["rd_gen_to_dags", "rd_gen_to_dags/vfed"]
 # Switch rd_gen_to_dags's admission policy from Federated (default) to the
 # static Laxity-Based baseline (plain GEDF + per-node priority).
 rd_gen_laxity = ["rd_gen_to_dags", "rd_gen_to_dags/laxity"]
+# Plain global EDF over the DAG pool, no admission test (journal evaluation:
+# response time and scheduling-path overheads).
+rd_gen_gedf = ["rd_gen_to_dags", "rd_gen_to_dags/gedf"]
 # Switch rd_gen_to_dags's admission policy from Federated (default) to
 # DAG-Fluid's static admission test (placeholder ClusteredEDF dispatch, not
 # the papers' fluid-rate DP-Fair/DP-Wrap execution -- see build_dag.rs's own
@@ -169,6 +172,10 @@ test_async_mutex = ["dep:test_async_mutex"]
 test_measure_channel = ["dep:test_measure_channel"]
 test_measure_channel_heavy = ["dep:test_measure_channel_heavy"]
 test_dag = ["dep:test_dag"]
+# test_dag with a payload on every edge, copied (`Vec<u8>`) or shared
+# (`Arc<Vec<u8>>`); size from the build-time env var TEST_DAG_PAYLOAD_BYTES.
+test_dag_payload = ["test_dag", "test_dag/payload"]
+test_dag_payload_arc = ["test_dag", "test_dag/payload_arc"]
 test_dvfs = ["dep:test_dvfs", "dvfs"]
 test_raspi_dvfs = ["dep:test_raspi_dvfs"]
 test_voluntary_preemption = ["dep:test_voluntary_preemption"]

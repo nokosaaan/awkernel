@@ -13,3 +13,13 @@ default-features = false
 [dependencies.awkernel_lib]
 path = "../../../awkernel_lib"
 default-features = false
+
+[features]
+default = []
+# Publish/subscribe latency by message size (journal evaluation): the DAG
+# carries a `TEST_DAG_PAYLOAD_BYTES`-byte payload (build-time env var,
+# default 1024) on every edge. See `payload.rs`.
+payload = []
+# With `payload`: share the payload as `Arc<Vec<u8>>` (zero-copy) instead of
+# copying a `Vec<u8>` on every publish.
+payload_arc = ["payload"]

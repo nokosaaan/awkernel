@@ -171,7 +171,25 @@ impl<O: ClusteredOrdering> ClusteredScheduler<O> {
         }
     }
 
+    /// [`Self::decide_preemption`], timed per call while a trace is
+    /// recording (`trace::overhead`, kind `P`).
     fn invoke_preemption(&self, task: Arc<Task>) -> bool {
+        #[cfg(feature = "perf")]
+        if crate::task::trace::overhead::is_recording() {
+            let start = awkernel_lib::delay::cpu_counter();
+            let sent = self.decide_preemption(task);
+            let ticks = awkernel_lib::delay::cpu_counter().saturating_sub(start);
+            crate::task::trace::overhead::record_ticks(
+                crate::task::trace::overhead::OVH_PREEMPT_DECISION,
+                ticks,
+                u32::from(sent),
+            );
+            return sent;
+        }
+        self.decide_preemption(task)
+    }
+
+    fn decide_preemption(&self, task: Arc<Task>) -> bool {
         if !PREEMPTION_ENABLED {
             return false;
         }

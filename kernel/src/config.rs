@@ -23,11 +23,53 @@ pub const AUTO_TRACE_ENABLED: bool = true;
 /// ~1 s and finish `finish_create_dags` at ~5 s after boot) so the trace
 /// window covers the DAG from its very first release.
 #[allow(dead_code)]
-pub const AUTO_TRACE_START_DELAY_SECS: u64 = 2;
+pub const AUTO_TRACE_START_DELAY_SECS: u64 =
+    env_u64_or(option_env!("AWKERNEL_TRACE_DELAY_SECS"), 2);
 
 /// Length of the auto-trace recording in seconds.
 #[allow(dead_code)]
-pub const AUTO_TRACE_DURATION_SECS: u64 = 10;
+pub const AUTO_TRACE_DURATION_SECS: u64 = env_u64_or(option_env!("AWKERNEL_TRACE_SECS"), 10);
+
+/// Upper bound on the number of CPUs brought up (primary included), set at
+/// build time with `AWKERNEL_MAX_CPUS=<n>`; 0 (the default) brings up every
+/// CPU (`None`). The APs with the lowest local APIC IDs are kept, which on Intel
+/// hybrid CPUs are the P-cores. Lets an evaluation run on a fixed number of
+/// worker cores regardless of the machine (e.g. 5 = primary + 3 DAG-pool
+/// workers + 1 regular-pool worker, the Raspberry Pi 4 setting).
+#[allow(dead_code)]
+pub const MAX_CPUS: Option<usize> = match env_u64_or(option_env!("AWKERNEL_MAX_CPUS"), 0) {
+    0 => None,
+    n => Some(n as usize),
+};
+
+/// Build-time override for a numeric setting: `value` parsed as a decimal
+/// `u64`, or `default` if it is unset. A malformed value fails the build.
+#[allow(dead_code)]
+const fn env_u64_or(value: Option<&str>, default: u64) -> u64 {
+    let Some(value) = value else {
+        return default;
+    };
+    let bytes = value.as_bytes();
+    assert!(!bytes.is_empty(), "empty numeric build-time setting");
+    let mut result: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let digit = bytes[i];
+        assert!(
+            digit.is_ascii_digit(),
+            "non-decimal numeric build-time setting"
+        );
+        result = match result.checked_mul(10) {
+            Some(v) => match v.checked_add((digit - b'0') as u64) {
+                Some(v) => v,
+                None => panic!("numeric build-time setting overflows u64"),
+            },
+            None => panic!("numeric build-time setting overflows u64"),
+        };
+        i += 1;
+    }
+    result
+}
 
 /// Auto-reboot: reboot the machine (see
 /// `awkernel_lib::arch::x86_64::power::reboot`) a fixed time after boot,
@@ -94,3 +136,8 @@ pub unsafe fn init() {
         awkernel_lib::config::set_stack_start(STACK_START);
     }
 }
+
+const _: () = assert!(
+    !matches!(MAX_CPUS, Some(1)),
+    "AWKERNEL_MAX_CPUS must be 0 (no limit) or at least 2: the primary CPU runs no task"
+);

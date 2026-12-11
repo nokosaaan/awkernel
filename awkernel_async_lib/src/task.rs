@@ -1449,6 +1449,22 @@ pub mod perf {
                 },
                 PerfState::Boot => (),
             }
+
+            // Per-event samples for the overhead distributions (only while
+            // a trace is recording; see `trace::overhead`).
+            match state {
+                PerfState::ContextSwitch => super::trace::overhead::record_ticks(
+                    super::trace::overhead::OVH_CTX_SWITCH,
+                    diff,
+                    0,
+                ),
+                PerfState::ContextSwitchMain => super::trace::overhead::record_ticks(
+                    super::trace::overhead::OVH_CTX_SWITCH_MAIN,
+                    diff,
+                    0,
+                ),
+                _ => (),
+            }
         }
 
         let cnt = awkernel_lib::delay::cpu_counter();

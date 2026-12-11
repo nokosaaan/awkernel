@@ -1,16 +1,35 @@
 #![no_std]
 extern crate alloc;
 
-use alloc::{borrow::Cow, vec, vec::Vec};
-use awkernel_async_lib::dag::{create_dag, finish_create_dags, DagError};
+#[cfg_attr(feature = "payload", allow(unused_imports))]
+use alloc::{borrow::Cow, vec};
+#[cfg_attr(feature = "payload", allow(unused_imports))]
+use awkernel_async_lib::dag::{create_dag, finish_create_dags};
+#[cfg_attr(feature = "payload", allow(unused_imports))]
 use awkernel_async_lib::scheduler::SchedulerType;
+#[cfg_attr(feature = "payload", allow(unused_imports))]
 use awkernel_lib::{cpu::CpuSet, delay::wait_microsec};
+#[cfg_attr(feature = "payload", allow(unused_imports))]
 use core::time::Duration;
 
+#[cfg(feature = "payload")]
+mod payload;
+
+#[cfg_attr(feature = "payload", allow(dead_code))]
 const LOG_ENABLE: bool = true;
+#[cfg_attr(feature = "payload", allow(dead_code))]
 const SOURCE_EXECUTION_TIME_US: u64 = 100_000;
 
 pub async fn run() {
+    #[cfg(feature = "payload")]
+    payload::run().await;
+
+    #[cfg(not(feature = "payload"))]
+    run_default().await;
+}
+
+#[cfg(not(feature = "payload"))]
+async fn run_default() {
     wait_microsec(1000000);
 
     let period = Duration::from_secs(1);

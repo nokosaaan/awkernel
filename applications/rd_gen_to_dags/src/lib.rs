@@ -10,7 +10,12 @@ mod time_unit;
 pub(crate) use fluid_offline::dag_graph;
 
 use alloc::{string::String, vec, vec::Vec};
-#[cfg(not(any(feature = "vfed", feature = "laxity", feature = "dagfluid")))]
+#[cfg(not(any(
+    feature = "vfed",
+    feature = "laxity",
+    feature = "dagfluid",
+    feature = "gedf"
+)))]
 use awkernel_async_lib::dag_sched::policy::federated;
 #[cfg(feature = "vfed")]
 use awkernel_async_lib::dag_sched::policy::vfed::{self, PackingStrategy};
@@ -148,7 +153,12 @@ fn dag_metrics(dag_data: &parse_yaml::DagData) -> Result<DagMetrics, String> {
 /// (`federated::admit_batch`, which picks Li et al. / Baruah DATE 2015 /
 /// Baruah IPDPS 2015 from the set's deadline type), one assignment per DAG
 /// in `dags_data` order.
-#[cfg(not(any(feature = "vfed", feature = "laxity", feature = "dagfluid")))]
+#[cfg(not(any(
+    feature = "vfed",
+    feature = "laxity",
+    feature = "dagfluid",
+    feature = "gedf"
+)))]
 fn federated_admit_batch(
     dags_data: &[parse_yaml::DagData],
 ) -> Result<Vec<federated::FederatedAssignment>, String> {
@@ -194,7 +204,7 @@ pub async fn run() {
     // Federated decides the whole task set at once (see
     // `federated_admit_batch`); a rejected batch runs nothing, like the
     // papers' `return FAILURE` (and like V-Fed's `admit_batch` below).
-    #[cfg(not(any(feature = "laxity", feature = "dagfluid")))]
+    #[cfg(not(any(feature = "laxity", feature = "dagfluid", feature = "gedf")))]
     let federated_assignments: Vec<Option<_>> = match federated_admit_batch(&dags_data) {
         Ok(a) => a.into_iter().map(Some).collect(),
         Err(e) => {
@@ -202,7 +212,7 @@ pub async fn run() {
             return;
         }
     };
-    #[cfg(any(feature = "laxity", feature = "dagfluid"))]
+    #[cfg(any(feature = "laxity", feature = "dagfluid", feature = "gedf"))]
     let federated_assignments = vec![None; dags_data.len()];
 
     let mut success_build_dags = vec![];

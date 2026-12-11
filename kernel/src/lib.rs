@@ -193,6 +193,10 @@ fn make_stdin_nonblocking() -> std::io::Result<()> {
 /// gets set (auto-trace disabled, `perf` off, or the trace task panics),
 /// `spawn_auto_reboot`'s own `AUTO_REBOOT_SECS` cap is what keeps the
 /// machine from waiting forever.
+#[cfg_attr(
+    not(any(feature = "perf", all(target_arch = "x86_64", target_os = "none"))),
+    allow(dead_code)
+)]
 static AUTO_TRACE_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Records a task execution trace automatically after boot (see
