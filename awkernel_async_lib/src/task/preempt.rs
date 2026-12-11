@@ -263,6 +263,10 @@ unsafe fn do_preemption() {
     let mut moved_preemption_pending = move_preemption_pending(cpu_id).unwrap();
     next = moved_preemption_pending.pop().unwrap(); // Use latest highest priority task.
 
+    // Dequeue of a preempting activation: it leaves the pending heap here.
+    #[cfg(feature = "perf")]
+    next.dispatch_stamps.on_dequeue();
+
     // Mark `next` as running before it becomes visible as the running task,
     // as `Scheduler::get_next()` does. `next` resumes either on its own
     // thread or on a new thread via `NEXT_TASK`, and neither path passes

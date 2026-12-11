@@ -83,6 +83,10 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
         let mut node = MCSNode::new();
         let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
         if !self.invoke_preemption(task.clone()) {
+            // Enqueue on the run-queue route (see `trace::overhead::DispatchStamps`).
+            #[cfg(feature = "perf")]
+            task.dispatch_stamps
+                .on_enqueue(crate::task::trace::overhead::PATH_QUEUE);
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let queue = data.get_or_insert_with(|| ReadyQueue::new(num_cpu()));
@@ -242,6 +246,11 @@ impl<O: ClusteredOrdering> ClusteredScheduler<O> {
         };
 
         if task.preempts(&target_task) {
+            // Enqueue on the preemption route: stamped before the push, as
+            // the victim may take it off the heap right after.
+            #[cfg(feature = "perf")]
+            task.dispatch_stamps
+                .on_enqueue(crate::task::trace::overhead::PATH_PREEMPT);
             push_preemption_pending(victim_cpu, task);
             let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
             set_need_preemption(target_task.id, victim_cpu);

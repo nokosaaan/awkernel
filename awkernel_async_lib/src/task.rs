@@ -176,6 +176,10 @@ pub struct Task {
     /// CPU time this task has used so far, in nanoseconds (see `cpu_time`).
     #[cfg(feature = "cpu_time_work")]
     pub(crate) exec_ns: AtomicU64,
+    /// Runnable -> enqueue -> dequeue -> dispatch of the current activation
+    /// (journal evaluation, `trace::overhead` kind `D`).
+    #[cfg(feature = "perf")]
+    pub(crate) dispatch_stamps: trace::overhead::DispatchStamps,
 }
 
 impl Task {
@@ -262,6 +266,8 @@ impl ArcWake for Task {
                 }
                 Initialized | Waiting => {
                     info.state = Runnable;
+                    #[cfg(feature = "perf")]
+                    self.dispatch_stamps.on_runnable();
                 }
             }
 
@@ -616,6 +622,8 @@ impl Tasks {
                     cpu_set,
                     #[cfg(feature = "cpu_time_work")]
                     exec_ns: AtomicU64::new(0),
+                    #[cfg(feature = "perf")]
+                    dispatch_stamps: trace::overhead::DispatchStamps::new(),
                 };
 
                 e.insert(Arc::new(task));
@@ -1691,6 +1699,11 @@ pub fn run_main() {
         if let Some(task) = get_next_task() {
             PREEMPTION_REQUEST[cpu_id].store(false, Ordering::Relaxed);
 
+            // Off a run queue now (a preempting task was already stamped by
+            // `do_preemption` when it left the pending heap).
+            #[cfg(feature = "perf")]
+            task.dispatch_stamps.on_dequeue();
+
             #[cfg(not(feature = "no_preempt"))]
             {
                 // If the next task is a preempted task, then the current task will yield to the thread holding the next task.
@@ -1809,12 +1822,24 @@ pub fn run_main() {
                 // END's label when the slice closes (2026-11-03), so both
                 // events of a slice end up with the same, correct period.
                 #[cfg(feature = "perf")]
-                let period_index_at_start: Option<u32> = {
+                let (period_index_at_start, dag_node): (
+                    Option<u32>,
+                    Option<(u32, u32)>,
+                ) = {
                     let mut node = MCSNode::new();
                     let info = task.info.lock(&mut node);
-                    info.get_dag_info()
-                        .map(|d| d.period_index.load(Ordering::Acquire))
+                    let dag_info = info.get_dag_info();
+                    (
+                        dag_info
+                            .as_ref()
+                            .map(|d| d.period_index.load(Ordering::Acquire)),
+                        dag_info.as_ref().map(|d| (d.dag_id, d.node_id)),
+                    )
                 };
+
+                // Dispatch: the poll of this activation starts right below.
+                #[cfg(feature = "perf")]
+                task.dispatch_stamps.on_dispatch(dag_node);
 
                 // Invoke a task.
                 catch_unwind(|| {

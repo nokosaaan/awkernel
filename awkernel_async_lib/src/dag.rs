@@ -876,9 +876,10 @@ impl Dag {
                 };
                 jobs.insert(job, job_info);
 
-                // Release to enqueue: this runs in the scheduler's
-                // `wake_task`, right before the source node is pushed to the
-                // run queue.
+                // The job's release as the scheduler sees it: this runs in
+                // the scheduler's `wake_task`, after the source became
+                // `Runnable` and before it is enqueued (the host pairs this
+                // with the source's `D` sample for the real enqueue time).
                 #[cfg(feature = "perf")]
                 if crate::task::trace::overhead::is_recording() {
                     crate::task::trace::overhead::record(
@@ -888,6 +889,7 @@ impl Dag {
                             aux: job,
                             v0: self.next_release_ns.load(Ordering::Acquire),
                             v1: awkernel_lib::delay::uptime_nano() as u64,
+                            ..Default::default()
                         },
                     );
                 }
