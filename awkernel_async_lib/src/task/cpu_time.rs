@@ -38,8 +38,9 @@ fn now_ns() -> u64 {
 }
 
 /// A slice of a task that has used `base_ns` of CPU time so far starts on
-/// this CPU.
+/// this CPU. Must be called with interrupts disabled.
 pub(crate) fn slice_start(base_ns: u64) {
+    debug_assert!(!awkernel_lib::interrupt::are_enabled());
     let cpu_id = awkernel_lib::cpu::cpu_id();
     SLICE_BASE_NS[cpu_id].store(base_ns, Ordering::Relaxed);
     SLICE_START_NS[cpu_id].store(now_ns(), Ordering::Relaxed);
@@ -47,7 +48,9 @@ pub(crate) fn slice_start(base_ns: u64) {
 }
 
 /// The current slice on this CPU ends; returns the task's CPU time so far.
+/// Must be called with interrupts disabled.
 pub(crate) fn slice_end() -> u64 {
+    debug_assert!(!awkernel_lib::interrupt::are_enabled());
     let cpu_id = awkernel_lib::cpu::cpu_id();
     IN_SLICE[cpu_id].store(false, Ordering::Release);
     let start = SLICE_START_NS[cpu_id].load(Ordering::Relaxed);

@@ -11,11 +11,35 @@ crate-type = ["rlib"]
 log = "0.4"
 libm = "0.2"
 csv-core = "0.1"
+heapless = "0.8"
+nalgebra = { version = "0.32", default-features = false }
 awkernel_async_lib = { path = "../../awkernel_async_lib", default-features = false }
 awkernel_lib = { path = "../../awkernel_lib", default-features = false }
+common_types = { path = "./common_types", default-features = false }
 imu_driver = { path = "./imu_driver", default-features = false }
 imu_corrector = { path = "./imu_corrector", default-features = false }
 vehicle_velocity_converter = { path = "./vehicle_velocity_converter", default-features = false }
 gyro_odometer = { path = "./gyro_odometer", default-features = false}
-ekf_localizer = { path = "./ekf_localizer", default-features = false }
+ekf_localizer = { path = "./ekf_localizer", default-features = false}
+localization_types = { path = "./localization_types", default-features = false }
+stop_filter = { path = "./stop_filter", default-features = false }
+twist2accel = { path = "./twist2accel", default-features = false }
+trajectory_follower = { path = "./trajectory_follower", default-features = false }
+command_gate = { path = "./command_gate", default-features = false }
+constant_jerk_deceleration_controller = { path = "./constant_jerk_deceleration_controller", default-features = false }
+ndt_scan_matcher = { path = "./ndt_scan_matcher", default-features = false }
 
+[features]
+# One DAG per period of the node diagram instead of a single 33 ms DAG.
+dag_multi = []
+# Replay recorded inputs (POSE / TRAJECTORY / MRM_TRIGGER / IMU / VELOCITY / GATE CSVs) instead of
+# the synthetic LiDAR + NDT and the dummy MRM trigger (open loop).
+replay = []
+# Receive AWSIM's inputs live over UDP from the host (closed loop); only TRAJECTORY is embedded.
+# Exclusive with `replay`.
+live = []
+# Skip NIC IPv4 configuration, 2 s network sleep, and UDP sender tasks (for
+# real-machine open-loop `replay` runs without a NIC driver).
+no_net = []
+# Forward perf_report to awkernel_async_lib so DAG labels can be attached.
+perf_report = ["awkernel_async_lib/perf_report"]

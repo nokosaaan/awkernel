@@ -47,10 +47,13 @@ use awkernel_lib::{
     cpu::NUM_MAX_CPU,
     sync::{mcs::MCSNode, mutex::Mutex},
 };
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering},
+};
 
 /// The format of the report. Incremented when a line changes.
-const REPORT_VERSION: u32 = 1;
+const REPORT_VERSION: u32 = 2;
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
 
@@ -114,6 +117,67 @@ impl Stat {
 }
 
 // ---------------------------------------------------------------------------
+// Per-CPU log2 histograms (Shared Histogram Wire Contract).
+
+const NUM_BUCKETS: usize = 128;
+const SUB_BITS: u32 = 2;
+const HIST_CPUS: usize = 64;
+
+/// Map `v` to a bucket index in `0..NUM_BUCKETS` (`SUB_BITS = 2` log2 sub-buckets).
+#[inline(always)]
+fn hist_bucket(v: u64) -> usize {
+    if v < (1 << SUB_BITS) {
+        v as usize
+    } else {
+        let exp = 63 - v.leading_zeros();
+        let sub = ((v >> (exp - SUB_BITS)) & ((1 << SUB_BITS) - 1)) as usize;
+        ((((exp as usize) - 1) << SUB_BITS) + sub).min(NUM_BUCKETS - 1)
+    }
+}
+
+/// Lock-free per-CPU histogram of [`NUM_BUCKETS`] `AtomicU32` counters.
+struct Hist {
+    buckets: [AtomicU32; NUM_BUCKETS],
+}
+
+impl Hist {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU32::new(0) }; NUM_BUCKETS],
+        }
+    }
+
+    #[inline(always)]
+    fn add(&self, value: u64) {
+        let bucket = hist_bucket(value);
+        if let Some(counter) = self.buckets.get(bucket) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        for bucket in self.buckets.iter() {
+            bucket.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn format_sparse(&self) -> Option<String> {
+        let mut out = String::new();
+        for (idx, bucket) in self.buckets.iter().enumerate() {
+            let count = bucket.load(Ordering::Relaxed);
+            if count == 0 {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(';');
+            }
+            let _ = write!(out, "{idx}:{count}");
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Perf states.
 
 /// The perf states, in the order of `PerfState`, and the accounting itself.
@@ -121,8 +185,8 @@ const STATE_NAMES: [&str; 8] = [
     "boot",
     "kernel",
     "task",
-    "context_switch",
-    "context_switch_main",
+    "context_switch_yield",
+    "context_switch_run_main",
     "interrupt",
     "idle",
     "perf",
@@ -135,6 +199,17 @@ const NUM_STATES: usize = STATE_NAMES.len();
 
 static STATES: [[Stat; NUM_STATES]; NUM_MAX_CPU] =
     [const { [const { Stat::new() }; NUM_STATES] }; NUM_MAX_CPU];
+static STATE_HISTS: [[Hist; NUM_STATES]; HIST_CPUS] =
+    [const { [const { Hist::new() }; NUM_STATES] }; HIST_CPUS];
+
+/// Return `(count, total_cycles, max_cycles)` for `state` on `cpu_id`.
+#[inline(always)]
+pub(super) fn state_stat(cpu_id: usize, state: usize) -> (u64, u64, u64) {
+    STATES
+        .get(cpu_id)
+        .and_then(|states| states.get(state))
+        .map_or((0, 0, 0), Stat::get)
+}
 
 /// Record an interval of `cycles` in the state `state` (an index of
 /// [`STATE_NAMES`]) on `cpu_id`. Called by the perf state machine.
@@ -145,6 +220,9 @@ pub(super) fn record_state(cpu_id: usize, state: usize, cycles: u64) {
     }
     if let Some(stat) = STATES.get(cpu_id).and_then(|states| states.get(state)) {
         stat.add(cycles);
+    }
+    if let Some(hist) = STATE_HISTS.get(cpu_id).and_then(|hists| hists.get(state)) {
+        hist.add(cycles);
     }
 }
 
@@ -194,6 +272,8 @@ const NUM_LATENCIES: usize = LATENCY_NAMES.len();
 
 static LATENCIES: [[Stat; NUM_LATENCIES]; NUM_MAX_CPU] =
     [const { [const { Stat::new() }; NUM_LATENCIES] }; NUM_MAX_CPU];
+static LATENCY_HISTS: [[Hist; NUM_LATENCIES]; HIST_CPUS] =
+    [const { [const { Hist::new() }; NUM_LATENCIES] }; HIST_CPUS];
 
 /// Record an interval of `ns` of `kind` on the calling CPU.
 #[inline(always)]
@@ -207,6 +287,12 @@ pub(crate) fn record_latency(kind: Latency, ns: u64) {
         .and_then(|latencies| latencies.get(kind as usize))
     {
         stat.add(ns);
+    }
+    if let Some(hist) = LATENCY_HISTS
+        .get(cpu_id)
+        .and_then(|hists| hists.get(kind as usize))
+    {
+        hist.add(ns);
     }
 }
 
@@ -443,7 +529,7 @@ pub fn set_dag_label(dag_id: u32, label: &str) {
 // Pub/sub timestamps.
 
 /// Whether [`print`] prints the `PERF_PUBSUB` lines: `AWKERNEL_PERF_PUBSUB=0`
-/// at build time leaves them out (they are still recorded). The response-time
+/// at build time leaves them out and skips recording them. The response-time
 /// experiment does not need them, and the serial output takes time.
 const PRINT_PUBSUB: bool = match option_env!("AWKERNEL_PERF_PUBSUB") {
     Some(value) => !matches!(value.as_bytes(), b"0"),
@@ -504,7 +590,7 @@ pub(crate) fn record_pubsub(
     dag_id: u32,
     node_id: u32,
 ) {
-    if !is_recording() {
+    if !PRINT_PUBSUB || !is_recording() {
         return;
     }
     let Some(role_index) = usize::try_from(role).ok().filter(|&r| r < PUBSUB_ROLES) else {
@@ -611,11 +697,20 @@ pub fn start() {
     for stat in STATES.iter().flatten().chain(LATENCIES.iter().flatten()) {
         stat.clear();
     }
+    for hist in STATE_HISTS
+        .iter()
+        .flatten()
+        .chain(LATENCY_HISTS.iter().flatten())
+    {
+        hist.clear();
+    }
     JOBS_DROPPED.store(0, Ordering::Relaxed);
     clear_pubsub();
 
     WINDOW_START_CYCLES.store(awkernel_lib::delay::cpu_counter(), Ordering::Relaxed);
     WINDOW_START_NS.store(now_ns(), Ordering::Relaxed);
+    #[cfg(feature = "perf_timeline")]
+    super::timeline::start();
     RECORDING.store(true, Ordering::Release);
 }
 
@@ -623,6 +718,8 @@ pub fn start() {
 /// wait below.
 pub fn stop() {
     RECORDING.store(false, Ordering::Release);
+    #[cfg(feature = "perf_timeline")]
+    super::timeline::stop();
     WINDOW_END_CYCLES.store(awkernel_lib::delay::cpu_counter(), Ordering::Relaxed);
     WINDOW_END_NS.store(now_ns(), Ordering::Relaxed);
     awkernel_lib::delay::wait_millisec(1);
@@ -697,6 +794,32 @@ pub fn print_latencies() {
     }
 }
 
+/// Print the per-CPU sparse histograms of perf states and scheduling-path
+/// latencies.
+pub fn print_histograms() {
+    line("# PERF_HIST,group,cpu,kind,buckets");
+    let num_cpu = awkernel_lib::cpu::num_cpu().min(HIST_CPUS);
+    for (cpu_id, states) in STATE_HISTS.iter().enumerate().take(num_cpu) {
+        // `boot` is never left during the window.
+        for (state, hist) in states.iter().enumerate().skip(1) {
+            let Some(buckets) = hist.format_sparse() else {
+                continue;
+            };
+            let name = STATE_NAMES.get(state).copied().unwrap_or("?");
+            line(&format!("PERF_HIST,state,{cpu_id},{name},{buckets}"));
+        }
+    }
+    for (cpu_id, latencies) in LATENCY_HISTS.iter().enumerate().take(num_cpu) {
+        for (kind, hist) in latencies.iter().enumerate() {
+            let Some(buckets) = hist.format_sparse() else {
+                continue;
+            };
+            let name = LATENCY_NAMES.get(kind).copied().unwrap_or("?");
+            line(&format!("PERF_HIST,latency,{cpu_id},{name},{buckets}"));
+        }
+    }
+}
+
 /// Print the DAG labels, the DAG edges and every recorded job.
 pub fn print_jobs() {
     {
@@ -747,8 +870,8 @@ pub fn print_jobs() {
 }
 
 /// Print the whole report: the window, the perf states, the scheduling-path
-/// latencies, the jobs, and the pub/sub timestamps, between `PERF_BEGIN` and
-/// `PERF_END`.
+/// latencies, the histograms, the jobs, and the pub/sub timestamps, between
+/// `PERF_BEGIN` and `PERF_END`.
 pub fn print() {
     line(&format!("PERF_BEGIN,{REPORT_VERSION}"));
     line("# PERF_WINDOW,start_ns,end_ns,num_cpu");
@@ -758,13 +881,70 @@ pub fn print() {
         WINDOW_END_NS.load(Ordering::Relaxed),
         awkernel_lib::cpu::num_cpu()
     ));
+    let window_ns = WINDOW_END_NS
+        .load(Ordering::Relaxed)
+        .saturating_sub(WINDOW_START_NS.load(Ordering::Relaxed));
+    let window_cycles = WINDOW_END_CYCLES
+        .load(Ordering::Relaxed)
+        .saturating_sub(WINDOW_START_CYCLES.load(Ordering::Relaxed));
+    line("# PERF_HIST_SCALE,window_ns,window_cycles");
+    line(&format!("PERF_HIST_SCALE,{window_ns},{window_cycles}"));
     print_states();
     print_latencies();
+    print_histograms();
     print_jobs();
     print_pubsub();
     line(&format!(
         "PERF_DROPPED,jobs,{}",
         JOBS_DROPPED.load(Ordering::Relaxed)
     ));
+    #[cfg(feature = "perf_timeline")]
+    super::timeline::print();
     line("PERF_END");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hist_bucket_mapping_and_boundaries() {
+        assert_eq!(hist_bucket(0), 0);
+        assert_eq!(hist_bucket(1), 1);
+        assert_eq!(hist_bucket(2), 2);
+        assert_eq!(hist_bucket(3), 3);
+
+        assert_eq!(hist_bucket(4), 4);
+        assert_eq!(hist_bucket(5), 5);
+        assert_eq!(hist_bucket(6), 6);
+        assert_eq!(hist_bucket(7), 7);
+
+        assert_eq!(hist_bucket(8), 8);
+        assert_eq!(hist_bucket(9), 8);
+        assert_eq!(hist_bucket(10), 9);
+        assert_eq!(hist_bucket(15), 11);
+        assert_eq!(hist_bucket(16), 12);
+
+        // Highest exact bucket before clamping: exp = 32 (values in [2^32, 2^33 - 1])
+        assert_eq!(hist_bucket(1u64 << 32), 124);
+        assert_eq!(hist_bucket((1u64 << 33) - 1), 127);
+        // Clamped above 2^33 - 1
+        assert_eq!(hist_bucket(1u64 << 33), 127);
+        assert_eq!(hist_bucket(u64::MAX), 127);
+    }
+
+    #[test]
+    fn hist_sparse_formatting_and_clear() {
+        let hist = Hist::new();
+        assert_eq!(hist.format_sparse(), None);
+
+        hist.add(0);
+        hist.add(8);
+        hist.add(9);
+        hist.add(u64::MAX);
+        assert_eq!(hist.format_sparse(), Some(String::from("0:1;8:2;127:1")));
+
+        hist.clear();
+        assert_eq!(hist.format_sparse(), None);
+    }
 }

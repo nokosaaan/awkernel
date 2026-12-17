@@ -7,7 +7,6 @@ mod time_unit;
 
 use alloc::vec;
 use awkernel_async_lib::{dag::finish_create_dags, scheduler::SchedulerType};
-use awkernel_lib::delay::wait_millisec;
 use build_dag::build_dag;
 
 // The DAG files under `RD_GEN_DAGS_DIR`, embedded by build.rs; defines
@@ -21,8 +20,8 @@ fn get_configured_scheduler_type(_dag_data: &parse_yaml::DagData) -> Option<Sche
     Some(SchedulerType::system_service())
 }
 
-/// `gedf`: global EDF over the DAG pool, with no admission test, so that an
-/// overloaded task set shows up as deadline misses at run time. The relative
+/// `gedf`: global EDF (`SchedulerType::GEDF`), with no admission test, so that
+/// an overloaded task set shows up as deadline misses at run time. The relative
 /// deadline is the end-to-end deadline of the sink, in the time unit of the
 /// YAML files. (The deadline of a DAG node is that of its job, which the DAG
 /// sets from the sink's deadline, so this value only labels the type.)
@@ -33,14 +32,10 @@ fn get_configured_scheduler_type(dag_data: &parse_yaml::DagData) -> Option<Sched
         .iter()
         .find(|node| node.is_sink())
         .and_then(|node| node.get_end_to_end_deadline())?;
-    Some(SchedulerType::EDF(
-        relative_deadline,
-        awkernel_async_lib::scheduler::global_dag_cpu_set(),
-    ))
+    Some(SchedulerType::GEDF(relative_deadline))
 }
 
 pub async fn run() {
-    wait_millisec(1000);
     time_unit::log_execution_mode();
 
     if DAG_FILES.is_empty() {

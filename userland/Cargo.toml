@@ -145,20 +145,25 @@ period-index-propagation = ["awkernel/period-index-propagation"]
 
 # Real-machine evaluation (see kernel/Cargo.toml for each one's doc).
 fix_freq = ["awkernel/fix_freq"]
-perf_report = ["perf", "awkernel/perf_report", "rd_gen_to_dags?/perf_report"]
+perf_report = ["perf", "awkernel/perf_report", "rd_gen_to_dags?/perf_report", "autoware?/perf_report"]
+perf_timeline = ["perf", "awkernel/perf_timeline"]
 # The last worker CPU runs the regular tasks, and the others form the DAG pool.
 dag_pool = ["awkernel_async_lib/dag_pool"]
 
 # Evaluation applications
 rd_gen_to_dags = ["dep:rd_gen_to_dags"]
-# rd_gen_to_dags with global EDF (no admission test) over every worker CPU,
-# or over the DAG pool if `dag_pool` is also on.
+# rd_gen_to_dags with global EDF (`SchedulerType::GEDF`, no admission test)
+# over every worker CPU.
 rd_gen_gedf = ["rd_gen_to_dags", "rd_gen_to_dags/gedf"]
 # rd_gen_to_dags nodes run for their execution time in CPU time.
 rd_gen_cpu_time = ["rd_gen_to_dags", "rd_gen_to_dags/cpu_time_work"]
 # rd_gen_to_dags DAGs are all released at the same time (one common start).
 rd_gen_sync = ["rd_gen_to_dags", "rd_gen_to_dags/sync_release"]
 autoware = ["dep:autoware"]
+autoware_dag_multi = ["autoware", "autoware/dag_multi"]
+autoware_replay = ["autoware", "autoware/replay"]
+autoware_live = ["autoware", "autoware/live"]
+autoware_no_net = ["autoware", "autoware/no_net"]
 
 # Test applications
 test_network = ["dep:test_network"]

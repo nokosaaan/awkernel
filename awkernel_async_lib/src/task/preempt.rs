@@ -77,6 +77,8 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     };
     #[cfg(feature = "perf_report")]
     let resumed_task = current_task.clone();
+    #[cfg(feature = "perf_timeline")]
+    let preempted_task_id = current_task.id;
 
     {
         let mut node = MCSNode::new();
@@ -97,6 +99,13 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     let current_cpu_ctx = current_ctx.get_cpu_context_mut();
     let next_cpu_ctx = next_thread.get_cpu_context();
 
+    // [start] context_switch: placed immediately before context_switch() so
+    // early returns in do_preemption() never leak the ContextSwitch state.
+    #[cfg(feature = "perf_timeline")]
+    super::perf::timeline::record_end(cpu_id, preempted_task_id);
+    #[cfg(feature = "perf")]
+    super::perf::start_context_switch();
+
     unsafe {
         // Save the current context.
         context_switch(current_cpu_ctx, next_cpu_ctx);
@@ -116,6 +125,9 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     // The switch aftermath is done; from here on this task runs its own code.
     #[cfg(feature = "perf")]
     super::perf::start_task();
+
+    #[cfg(feature = "perf_timeline")]
+    super::perf::timeline::record_start(awkernel_lib::cpu::cpu_id(), preempted_task_id);
 
     #[cfg(feature = "perf_report")]
     resumed_task.dispatch_stamps.on_dispatch();
@@ -331,18 +343,6 @@ extern "C" fn thread_entry(arg: usize) -> ! {
 ///
 /// Do not call this function during mutex locking.
 pub unsafe fn preemption() {
-    // [start] context_switch
-    // NOTE(nokosaaan): Placed here rather than at the call site: calling into
-    // the perf module from there would create a circular dependency between
-    // crates. Placing it in architecture-specific interrupt-handling code was
-    // also considered, but that would skip this accounting on architectures
-    // other than the one handled there. This location runs for every
-    // architecture and is reached immediately after the call site, so it is
-    // judged appropriate for now; this may need to change if the surrounding
-    // structure changes in the future.
-    #[cfg(feature = "perf")]
-    super::perf::start_context_switch();
-
     let _int_guard = InterruptGuard::new();
 
     let _heap_guard = {

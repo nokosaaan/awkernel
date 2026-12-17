@@ -553,8 +553,12 @@ pub mod perf {
     //!   resumed task returns to its own code, keeping per-task execution
     //!   times (measured WCET inputs) clean.
 
+    #[cfg(feature = "perf_timeline")]
+    mod compact;
     #[cfg(feature = "perf_report")]
     pub mod report;
+    #[cfg(feature = "perf_timeline")]
+    pub mod timeline;
 
     use alloc::boxed::Box;
     use alloc::string::{String, ToString};
@@ -593,28 +597,49 @@ pub mod perf {
 
     static mut START_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
+    #[cfg(not(feature = "perf_report"))]
     static mut KERNEL_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut TASK_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut INTERRUPT_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_MAIN_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut IDLE_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut PERF_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
+    #[cfg(not(feature = "perf_report"))]
     static mut KERNEL_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut TASK_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut INTERRUPT_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_MAIN_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut IDLE_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut PERF_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
+    #[cfg(not(feature = "perf_report"))]
     static mut KERNEL_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut TASK_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut INTERRUPT_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_MAIN_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut IDLE_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut PERF_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
     use alloc::{collections::BTreeMap, vec::Vec};
@@ -1096,8 +1121,9 @@ pub mod perf {
             let diff = end - start;
 
             #[cfg(feature = "perf_report")]
-            report::record_state(cpu_id, state.clone() as usize, diff);
+            report::record_state(cpu_id, state as usize, diff);
 
+            #[cfg(not(feature = "perf_report"))]
             match state {
                 PerfState::Kernel => unsafe {
                     let t = read_volatile(&KERNEL_TIME[cpu_id]);
@@ -1154,13 +1180,16 @@ pub mod perf {
         let cnt = awkernel_lib::delay::cpu_counter();
 
         unsafe {
-            // Overhead of this.
-            let t = read_volatile(&PERF_TIME[cpu_id]);
-            write_volatile(&mut PERF_TIME[cpu_id], t + (cnt - end));
-            let c = read_volatile(&PERF_COUNT[cpu_id]);
-            write_volatile(&mut PERF_COUNT[cpu_id], c + 1);
-            let wcet = read_volatile(&PERF_WCET[cpu_id]);
-            write_volatile(&mut PERF_WCET[cpu_id], wcet.max(cnt - end));
+            #[cfg(not(feature = "perf_report"))]
+            {
+                // Overhead of this.
+                let t = read_volatile(&PERF_TIME[cpu_id]);
+                write_volatile(&mut PERF_TIME[cpu_id], t + (cnt - end));
+                let c = read_volatile(&PERF_COUNT[cpu_id]);
+                write_volatile(&mut PERF_COUNT[cpu_id], c + 1);
+                let wcet = read_volatile(&PERF_WCET[cpu_id]);
+                write_volatile(&mut PERF_WCET[cpu_id], wcet.max(cnt - end));
+            }
 
             #[cfg(feature = "perf_report")]
             report::record_state(cpu_id, report::STATE_PERF, cnt - end);
@@ -1220,117 +1249,229 @@ pub mod perf {
         update_time_and_state(PerfState::Idle);
     }
 
+    #[cfg(feature = "perf_report")]
+    #[inline(always)]
+    fn report_avg(cpu_id: usize, state: usize) -> Option<f64> {
+        let (count, total, _) = report::state_stat(cpu_id, state);
+        (count != 0).then_some((total as f64) / (count as f64))
+    }
+
     #[inline(always)]
     pub fn get_kernel_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&KERNEL_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Kernel as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&KERNEL_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_task_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&TASK_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Task as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&TASK_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_interrupt_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&INTERRUPT_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Interrupt as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&INTERRUPT_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_context_switch_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitch as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_context_switch_main_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitchMain as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_MAIN_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_idle_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&IDLE_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Idle as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&IDLE_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_perf_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&PERF_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, report::STATE_PERF).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&PERF_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_kernel_time(cpu_id: usize) -> Option<f64> {
-        let total = get_kernel_time(cpu_id);
-        let count = unsafe { read_volatile(&KERNEL_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Kernel as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_kernel_time(cpu_id);
+            let count = unsafe { read_volatile(&KERNEL_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_task_time(cpu_id: usize) -> Option<f64> {
-        let total = get_task_time(cpu_id);
-        let count = unsafe { read_volatile(&TASK_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Task as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_task_time(cpu_id);
+            let count = unsafe { read_volatile(&TASK_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_interrupt_time(cpu_id: usize) -> Option<f64> {
-        let total = get_interrupt_time(cpu_id);
-        let count = unsafe { read_volatile(&INTERRUPT_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Interrupt as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_interrupt_time(cpu_id);
+            let count = unsafe { read_volatile(&INTERRUPT_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_context_switch_time(cpu_id: usize) -> Option<f64> {
-        let total = get_context_switch_time(cpu_id);
-        let count = unsafe { read_volatile(&CONTEXT_SWITCH_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::ContextSwitch as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_context_switch_time(cpu_id);
+            let count = unsafe { read_volatile(&CONTEXT_SWITCH_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_context_switch_main_time(cpu_id: usize) -> Option<f64> {
-        let total = get_context_switch_main_time(cpu_id);
-        let count = unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::ContextSwitchMain as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_context_switch_main_time(cpu_id);
+            let count = unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_idle_time(cpu_id: usize) -> Option<f64> {
-        let total = get_idle_time(cpu_id);
-        let count = unsafe { read_volatile(&IDLE_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Idle as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_idle_time(cpu_id);
+            let count = unsafe { read_volatile(&IDLE_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_perf_time(cpu_id: usize) -> Option<f64> {
-        let total = get_perf_time(cpu_id);
-        let count = unsafe { read_volatile(&PERF_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, report::STATE_PERF);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_perf_time(cpu_id);
+            let count = unsafe { read_volatile(&PERF_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_kernel_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&KERNEL_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Kernel as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&KERNEL_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_task_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&TASK_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Task as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&TASK_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_idle_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&IDLE_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Idle as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&IDLE_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_interrupt_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&INTERRUPT_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Interrupt as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&INTERRUPT_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_context_switch_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitch as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_context_switch_main_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitchMain as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_MAIN_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_perf_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&PERF_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, report::STATE_PERF).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&PERF_WCET[cpu_id])
+        }
     }
 }
 
@@ -1461,8 +1602,28 @@ pub fn run_main() {
                 // `get_next_task()` has already stored the task ID.
                 debug_assert_eq!(RUNNING[cpu_id].load(Ordering::Relaxed), task.id);
 
+                // Set up perf/dispatch/CPU-time state while interrupts are still
+                // disabled, so an early IRQ or preemption cannot observe half-
+                // initialized state or migrate `cpu_id` mid-setup.
+                #[cfg(feature = "perf")]
+                perf::start_task();
+
+                #[cfg(feature = "perf_timeline")]
+                perf::timeline::record_start(cpu_id, task.id);
+
+                #[cfg(feature = "perf_report")]
+                task.dispatch_stamps.on_dispatch();
+
+                // The CPU time of this poll (see `cpu_time`). `POLLING`
+                // tells a preemption that it stops the poll.
+                #[cfg(feature = "cpu_time_work")]
+                {
+                    POLLING[cpu_id].store(task.id, Ordering::Relaxed);
+                    cpu_time::slice_start(task.exec_ns.load(Ordering::Relaxed));
+                }
+
                 // Invoke a task.
-                catch_unwind(|| {
+                let result = catch_unwind(|| {
                     #[cfg(all(
                         any(target_arch = "aarch64", target_arch = "x86_64"),
                         not(feature = "std")
@@ -1471,43 +1632,31 @@ pub fn run_main() {
                         awkernel_lib::interrupt::enable();
                     }
 
-                    #[cfg(feature = "perf")]
-                    perf::start_task();
+                    guard.poll_unpin(&mut ctx)
+                });
 
-                    #[cfg(feature = "perf_report")]
-                    task.dispatch_stamps.on_dispatch();
+                #[cfg(all(
+                    any(target_arch = "aarch64", target_arch = "x86_64"),
+                    not(feature = "std")
+                ))]
+                {
+                    awkernel_lib::interrupt::disable();
+                }
 
-                    // The CPU time of this poll (see `cpu_time`). `POLLING`
-                    // tells a preemption that it stops the poll.
-                    #[cfg(feature = "cpu_time_work")]
-                    {
-                        POLLING[awkernel_lib::cpu::cpu_id()].store(task.id, Ordering::Relaxed);
-                        cpu_time::slice_start(task.exec_ns.load(Ordering::Relaxed));
-                    }
+                // The poll may end on another CPU than it started on.
+                #[cfg(feature = "cpu_time_work")]
+                {
+                    task.exec_ns.store(cpu_time::slice_end(), Ordering::Relaxed);
+                    POLLING[awkernel_lib::cpu::cpu_id()].store(0, Ordering::Relaxed);
+                }
 
-                    #[allow(clippy::let_and_return)]
-                    let result = guard.poll_unpin(&mut ctx);
+                #[cfg(feature = "perf_timeline")]
+                perf::timeline::record_end(awkernel_lib::cpu::cpu_id(), task.id);
 
-                    // The poll may end on another CPU than it started on.
-                    #[cfg(feature = "cpu_time_work")]
-                    {
-                        task.exec_ns.store(cpu_time::slice_end(), Ordering::Relaxed);
-                        POLLING[awkernel_lib::cpu::cpu_id()].store(0, Ordering::Relaxed);
-                    }
+                #[cfg(feature = "perf")]
+                perf::start_kernel();
 
-                    #[cfg(feature = "perf")]
-                    perf::start_kernel();
-
-                    #[cfg(all(
-                        any(target_arch = "aarch64", target_arch = "x86_64"),
-                        not(feature = "std")
-                    ))]
-                    {
-                        awkernel_lib::interrupt::disable();
-                    }
-
-                    result
-                })
+                result
             };
 
             let cpu_id = awkernel_lib::cpu::cpu_id();

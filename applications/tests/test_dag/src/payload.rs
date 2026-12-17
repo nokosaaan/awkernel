@@ -24,7 +24,7 @@ use awkernel_async_lib::{
     dag::{create_dag, finish_create_dags},
     scheduler::SchedulerType,
 };
-use awkernel_lib::{cpu::CpuSet, delay::wait_microsec};
+use awkernel_lib::delay::wait_microsec;
 use core::time::Duration;
 
 /// Payload size in bytes, from the build-time env var
@@ -86,8 +86,8 @@ const fn parse_usize_or(value: Option<&str>, default: usize) -> usize {
     result
 }
 
-fn edf() -> SchedulerType {
-    SchedulerType::EDF(RELATIVE_DEADLINE.as_micros() as u64, CpuSet::all())
+fn gedf() -> SchedulerType {
+    SchedulerType::GEDF(RELATIVE_DEADLINE.as_micros() as u64)
 }
 
 pub async fn run() {
@@ -109,7 +109,7 @@ pub async fn run() {
         "payload_source".into(),
         || -> (Payload,) { (make_payload(),) },
         vec![Cow::from("payload0")],
-        edf(),
+        gedf(),
         PERIOD,
         None,
     )
@@ -120,7 +120,7 @@ pub async fn run() {
         |(p,): (Payload,)| -> (Payload, Payload) { fork(p) },
         vec![Cow::from("payload0")],
         vec![Cow::from("payload1"), Cow::from("payload2")],
-        edf(),
+        gedf(),
         None,
     )
     .await;
@@ -130,7 +130,7 @@ pub async fn run() {
         |(p,): (Payload,)| -> (Payload,) { (p,) },
         vec![Cow::from("payload1")],
         vec![Cow::from("payload3")],
-        edf(),
+        gedf(),
         None,
     )
     .await;
@@ -140,7 +140,7 @@ pub async fn run() {
         |(p,): (Payload,)| -> (Payload,) { (p,) },
         vec![Cow::from("payload2")],
         vec![Cow::from("payload4")],
-        edf(),
+        gedf(),
         None,
     )
     .await;
@@ -152,7 +152,7 @@ pub async fn run() {
             core::hint::black_box((a.len(), b.len()));
         },
         vec![Cow::from("payload3"), Cow::from("payload4")],
-        edf(),
+        gedf(),
         RELATIVE_DEADLINE,
         None,
     )

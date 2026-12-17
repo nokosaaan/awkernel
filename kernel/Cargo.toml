@@ -153,4 +153,5 @@ fix_freq = []
 # window after boot (`config::PERF_REPORT_*`), print them from the primary
 # CPU with the perf print functions, and reboot (x86_64).
 perf_report = ["period-index-propagation", "awkernel_async_lib/perf_report"]
+perf_timeline = ["perf", "awkernel_async_lib/perf_timeline"]
 dvfs = ["awkernel_async_lib/dvfs"]

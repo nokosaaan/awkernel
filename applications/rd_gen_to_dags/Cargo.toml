@@ -27,10 +27,9 @@ nanoseconds = []
 
 # Scheduler Type
 prioritized_fifo = []
-# Schedule every DAG with global EDF (`EDF(relative_deadline,
-# global_dag_cpu_set())`), with no admission test: over every worker CPU, or
-# over the DAG pool with `awkernel_async_lib/dag_pool`.
-gedf = ["awkernel_async_lib/sched_edf"]
+# Schedule every DAG with global EDF (`SchedulerType::GEDF`), with no
+# admission test.
+gedf = ["awkernel_async_lib/sched_gedf"]
 
 # Run each node for its execution time in CPU time (time spent preempted or
 # in interrupts does not count), instead of a fixed amount of work.

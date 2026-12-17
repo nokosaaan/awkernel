@@ -18,7 +18,7 @@ use core::{
     fmt::Debug,
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
 };
 use kernel_info::KernelInfo;
 
@@ -42,6 +42,7 @@ extern "Rust" {
 const _: UserMain = || unsafe { __awkernel_user_main() };
 
 static PRIMARY_READY: AtomicBool = AtomicBool::new(false);
+static NUM_FREQ_PINNED: AtomicUsize = AtomicUsize::new(0);
 static NUM_READY_WORKER: AtomicU16 = AtomicU16::new(0);
 #[cfg(all(feature = "period-index-propagation", not(feature = "perf_report")))]
 const PERF_PRINT_INTERVAL_SECS: u64 = 30;
@@ -67,7 +68,7 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
 
         unsafe { awkernel_lib::cpu::set_num_cpu(kernel_info.num_cpu) };
 
-        init_cpu_execution_speed(kernel_info.cpu_id);
+        let pin_result = pin_cpu_frequency(kernel_info.cpu_id);
 
         #[cfg(not(feature = "std"))]
         init_interrupt();
@@ -82,6 +83,14 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         );
 
         PRIMARY_READY.store(true, Ordering::SeqCst);
+
+        // Wait until every CPU (including SMT siblings sharing a core with CPU#0)
+        // has pinned its frequency before measuring or calibrating.
+        NUM_FREQ_PINNED.fetch_add(1, Ordering::Release);
+        while NUM_FREQ_PINNED.load(Ordering::Acquire) < kernel_info.num_cpu {
+            awkernel_lib::delay::wait_microsec(10);
+        }
+        measure_and_calibrate_cpu(kernel_info.cpu_id, pin_result);
 
         // Wait until all other CPUs have incremented NUM_CPU
         while NUM_READY_WORKER.load(Ordering::SeqCst) < (kernel_info.num_cpu - 1) as u16 {
@@ -155,7 +164,12 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         awkernel_lib::delay::wait_microsec(10);
     }
 
-    init_cpu_execution_speed(kernel_info.cpu_id);
+    let pin_result = pin_cpu_frequency(kernel_info.cpu_id);
+    NUM_FREQ_PINNED.fetch_add(1, Ordering::Release);
+    while NUM_FREQ_PINNED.load(Ordering::Acquire) < awkernel_lib::cpu::num_cpu() {
+        awkernel_lib::delay::wait_microsec(10);
+    }
+    measure_and_calibrate_cpu(kernel_info.cpu_id, pin_result);
 
     #[cfg(not(feature = "std"))]
     {
@@ -197,27 +211,46 @@ fn init_interrupt() {
     awkernel_lib::interrupt::enable_irq(config::WAKEUP_IRQ);
 }
 
-/// Set up how fast this CPU executes, in this order:
+#[cfg(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std")))]
+struct PinResult(
+    Result<awkernel_lib::arch::x86_64::hwp::HwpLevels, awkernel_lib::arch::x86_64::hwp::HwpError>,
+);
+#[cfg(not(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std"))))]
+struct PinResult;
+
+/// Pin how fast this CPU executes before frequency measurement and calibration:
 /// 1. DVFS (`dvfs`): the per-CPU initialization, which requests the minimum
 ///    frequency.
 /// 2. `fix_freq`: pin the CPU to its own HWP Guaranteed Performance. This
 ///    runs after DVFS so the pin is the final frequency request.
-/// 3. Calibrate `busy_work` at the final frequency. `busy_work::spin_work`
-///    performs a calibrated amount of work, which rd_gen_to_dags uses for the
-///    execution time of its nodes (`task::cpu_time::spin_cpu_time` uses it in
-///    steps too).
-fn init_cpu_execution_speed(cpu_id: usize) {
+fn pin_cpu_frequency(cpu_id: usize) -> PinResult {
     #[cfg(all(feature = "dvfs", not(feature = "std")))]
     match unsafe { awkernel_lib::dvfs::cpu_init(cpu_id) } {
         Ok(_) => log::info!("CPU#{cpu_id} Successfully initialized DVFS"),
         Err(e) => log::warn!("CPU#{cpu_id} Failed to initialize DVFS: {e:?}"),
     }
 
+    #[cfg(not(all(feature = "dvfs", not(feature = "std"))))]
+    let _ = cpu_id;
+
     #[cfg(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std")))]
     {
-        use awkernel_lib::arch::x86_64::{dvfs, hwp};
+        PinResult(awkernel_lib::arch::x86_64::hwp::pin_to_guaranteed())
+    }
+    #[cfg(not(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std"))))]
+    {
+        PinResult
+    }
+}
 
-        match hwp::pin_to_guaranteed() {
+/// Measure the settled frequency and calibrate `busy_work` at the final
+/// frequency. Runs after every CPU (including SMT siblings) has pinned HWP.
+fn measure_and_calibrate_cpu(cpu_id: usize, pin_result: PinResult) {
+    #[cfg(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std")))]
+    {
+        use awkernel_lib::arch::x86_64::dvfs;
+
+        match pin_result.0 {
             Ok(levels) => {
                 // HWP transitions take tens of microseconds; settle before measuring.
                 awkernel_lib::delay::wait_millisec(1);
@@ -232,6 +265,9 @@ fn init_cpu_execution_speed(cpu_id: usize) {
             Err(e) => log::warn!("fix_freq: CPU#{cpu_id} frequency not pinned: {e:?}"),
         }
     }
+
+    #[cfg(not(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std"))))]
+    let _ = pin_result;
 
     // `busy_work` needs 64-bit atomics (not on rv32).
     #[cfg(not(target_has_atomic = "64"))]

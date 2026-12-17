@@ -84,7 +84,7 @@ impl HeadQueue for BinaryHeap<GEDFTask> {
 
 impl Scheduler for GEDFScheduler {
     fn wake_task(&self, task: Arc<Task>) {
-        let (absolute_deadline, wake_time) = {
+        let key = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let SchedulerType::GEDF(relative_deadline) = info.scheduler_type else {
@@ -92,6 +92,12 @@ impl Scheduler for GEDFScheduler {
             };
 
             let wake_time = awkernel_lib::delay::uptime();
+
+            // The job that this wake releases, if any (see
+            // `perf::report::take_release`).
+            #[cfg(feature = "perf_report")]
+            crate::task::perf::report::clear_release();
+
             let absolute_deadline = match &info.dag_info {
                 Some(dag_info) => {
                     calculate_and_update_dag_deadline(dag_info, wake_time, info.state)
@@ -104,6 +110,9 @@ impl Scheduler for GEDFScheduler {
                 ),
             };
 
+            #[cfg(feature = "perf_report")]
+            let release = crate::task::perf::report::take_release();
+
             // `PriorityInfo` cannot hold a later deadline.
             let absolute_deadline = absolute_deadline.min(MAX_TASK_PRIORITY);
 
@@ -111,8 +120,19 @@ impl Scheduler for GEDFScheduler {
                 .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
             info.update_absolute_deadline(absolute_deadline);
 
-            (absolute_deadline, wake_time)
+            #[cfg(feature = "perf_report")]
+            {
+                (absolute_deadline, wake_time, release)
+            }
+            #[cfg(not(feature = "perf_report"))]
+            {
+                (absolute_deadline, wake_time)
+            }
         };
+        #[cfg(feature = "perf_report")]
+        let (absolute_deadline, wake_time, release) = key;
+        #[cfg(not(feature = "perf_report"))]
+        let (absolute_deadline, wake_time) = key;
 
         let mut node = MCSNode::new();
         let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
@@ -125,10 +145,29 @@ impl Scheduler for GEDFScheduler {
             NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
         }
 
+        #[cfg(feature = "perf_report")]
+        {
+            let now = u64::try_from(awkernel_lib::delay::uptime_nano()).unwrap_or(u64::MAX);
+            task.dispatch_stamps.on_enqueue(now);
+            if let Some(release) = release {
+                crate::task::perf::report::on_source_enqueue(release, now);
+            }
+        }
+
         // NOTE(atsushi421): Currently, preemption is requested regardless of the number of idle CPUs.
         // While this implementation easily prevents priority inversion, it may also cause unnecessary preemption.
         // Therefore, a more sophisticated implementation will be considered in the future.
+        #[cfg(feature = "perf_report")]
+        let decision_start = awkernel_lib::delay::uptime_nano();
+
         request_preemption(&mut state, &task, None, super::pool::regular_cpus());
+
+        #[cfg(feature = "perf_report")]
+        crate::task::perf::report::record_latency(
+            crate::task::perf::report::Latency::PreemptionDecision,
+            u64::try_from(awkernel_lib::delay::uptime_nano().saturating_sub(decision_start))
+                .unwrap_or(u64::MAX),
+        );
 
         // Every enqueue goes through this function, including the re-wakes
         // that bypass `ArcWake::wake`, so notify the primary CPU here to
