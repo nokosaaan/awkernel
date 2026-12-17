@@ -177,6 +177,56 @@ impl Hist {
     }
 }
 
+/// Allocate a static `AtomicPtr<T>` table lazily if still null and return its
+/// base pointer. Allocations are leaked intentionally for the kernel lifetime.
+fn ensure_table<T>(slot: &AtomicPtr<T>, len: usize, mut make: impl FnMut() -> T) -> *mut T {
+    let ptr = slot.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        return ptr;
+    }
+    let items: Box<[T]> = (0..len).map(|_| make()).collect();
+    let table = Box::into_raw(items).cast::<T>();
+    match slot.compare_exchange(
+        core::ptr::null_mut(),
+        table,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => table,
+        Err(existing) => {
+            // SAFETY: `table` came from `Box::into_raw` above and was not published.
+            drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(table, len)) });
+            existing
+        }
+    }
+}
+
+#[inline(always)]
+fn hist_slot(
+    slot: &AtomicPtr<Hist>,
+    cpu_id: usize,
+    kind: usize,
+    num_kinds: usize,
+) -> Option<&'static Hist> {
+    let table = slot.load(Ordering::Acquire);
+    if table.is_null() || cpu_id >= HIST_CPUS || kind >= num_kinds {
+        return None;
+    }
+    // SAFETY: `table` points to `HIST_CPUS * num_kinds` `Hist` elements allocated
+    // in `start()` and never freed.
+    Some(unsafe { &*table.add(cpu_id * num_kinds + kind) })
+}
+
+#[inline(always)]
+fn state_hist(cpu_id: usize, state: usize) -> Option<&'static Hist> {
+    hist_slot(&STATE_HISTS, cpu_id, state, NUM_STATES)
+}
+
+#[inline(always)]
+fn latency_hist(cpu_id: usize, kind: usize) -> Option<&'static Hist> {
+    hist_slot(&LATENCY_HISTS, cpu_id, kind, NUM_LATENCIES)
+}
+
 // ---------------------------------------------------------------------------
 // Perf states.
 
@@ -199,8 +249,8 @@ const NUM_STATES: usize = STATE_NAMES.len();
 
 static STATES: [[Stat; NUM_STATES]; NUM_MAX_CPU] =
     [const { [const { Stat::new() }; NUM_STATES] }; NUM_MAX_CPU];
-static STATE_HISTS: [[Hist; NUM_STATES]; HIST_CPUS] =
-    [const { [const { Hist::new() }; NUM_STATES] }; HIST_CPUS];
+/// `HIST_CPUS * NUM_STATES` histograms, allocated in `.bss`-free heap on [`start`].
+static STATE_HISTS: AtomicPtr<Hist> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Return `(count, total_cycles, max_cycles)` for `state` on `cpu_id`.
 #[inline(always)]
@@ -221,7 +271,7 @@ pub(super) fn record_state(cpu_id: usize, state: usize, cycles: u64) {
     if let Some(stat) = STATES.get(cpu_id).and_then(|states| states.get(state)) {
         stat.add(cycles);
     }
-    if let Some(hist) = STATE_HISTS.get(cpu_id).and_then(|hists| hists.get(state)) {
+    if let Some(hist) = state_hist(cpu_id, state) {
         hist.add(cycles);
     }
 }
@@ -272,8 +322,8 @@ const NUM_LATENCIES: usize = LATENCY_NAMES.len();
 
 static LATENCIES: [[Stat; NUM_LATENCIES]; NUM_MAX_CPU] =
     [const { [const { Stat::new() }; NUM_LATENCIES] }; NUM_MAX_CPU];
-static LATENCY_HISTS: [[Hist; NUM_LATENCIES]; HIST_CPUS] =
-    [const { [const { Hist::new() }; NUM_LATENCIES] }; HIST_CPUS];
+/// `HIST_CPUS * NUM_LATENCIES` histograms, allocated in heap on [`start`].
+static LATENCY_HISTS: AtomicPtr<Hist> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Record an interval of `ns` of `kind` on the calling CPU.
 #[inline(always)]
@@ -288,10 +338,7 @@ pub(crate) fn record_latency(kind: Latency, ns: u64) {
     {
         stat.add(ns);
     }
-    if let Some(hist) = LATENCY_HISTS
-        .get(cpu_id)
-        .and_then(|hists| hists.get(kind as usize))
-    {
+    if let Some(hist) = latency_hist(cpu_id, kind as usize) {
         hist.add(ns);
     }
 }
@@ -671,37 +718,20 @@ pub fn print_pubsub() {
 
 /// Open the window: clear the statistics and start recording.
 pub fn start() {
-    if JOBS.load(Ordering::Acquire).is_null() {
-        let slots: Box<[JobSlot]> = (0..MAX_DAGS * MAX_JOBS).map(|_| JobSlot::new()).collect();
-        let table = Box::into_raw(slots).cast::<JobSlot>();
-        if JOBS
-            .compare_exchange(
-                core::ptr::null_mut(),
-                table,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            // SAFETY: `table` came from `Box::into_raw` above and was not
-            // published.
-            drop(unsafe {
-                Box::from_raw(core::ptr::slice_from_raw_parts_mut(
-                    table,
-                    MAX_DAGS * MAX_JOBS,
-                ))
-            });
-        }
-    }
+    ensure_table(&JOBS, MAX_DAGS * MAX_JOBS, JobSlot::new);
+    let state_len = HIST_CPUS * NUM_STATES;
+    let state_ptr = ensure_table(&STATE_HISTS, state_len, Hist::new);
+    let latency_len = HIST_CPUS * NUM_LATENCIES;
+    let latency_ptr = ensure_table(&LATENCY_HISTS, latency_len, Hist::new);
 
     for stat in STATES.iter().flatten().chain(LATENCIES.iter().flatten()) {
         stat.clear();
     }
-    for hist in STATE_HISTS
-        .iter()
-        .flatten()
-        .chain(LATENCY_HISTS.iter().flatten())
-    {
+    // SAFETY: `state_ptr` / `latency_ptr` point to `state_len` / `latency_len`
+    // initialized `Hist` elements allocated above and never freed.
+    let state_hists = unsafe { core::slice::from_raw_parts(state_ptr, state_len) };
+    let latency_hists = unsafe { core::slice::from_raw_parts(latency_ptr, latency_len) };
+    for hist in state_hists.iter().chain(latency_hists.iter()) {
         hist.clear();
     }
     JOBS_DROPPED.store(0, Ordering::Relaxed);
@@ -799,22 +829,20 @@ pub fn print_latencies() {
 pub fn print_histograms() {
     line("# PERF_HIST,group,cpu,kind,buckets");
     let num_cpu = awkernel_lib::cpu::num_cpu().min(HIST_CPUS);
-    for (cpu_id, states) in STATE_HISTS.iter().enumerate().take(num_cpu) {
+    for cpu_id in 0..num_cpu {
         // `boot` is never left during the window.
-        for (state, hist) in states.iter().enumerate().skip(1) {
-            let Some(buckets) = hist.format_sparse() else {
+        for (state, &name) in STATE_NAMES.iter().enumerate().skip(1) {
+            let Some(buckets) = state_hist(cpu_id, state).and_then(Hist::format_sparse) else {
                 continue;
             };
-            let name = STATE_NAMES.get(state).copied().unwrap_or("?");
             line(&format!("PERF_HIST,state,{cpu_id},{name},{buckets}"));
         }
     }
-    for (cpu_id, latencies) in LATENCY_HISTS.iter().enumerate().take(num_cpu) {
-        for (kind, hist) in latencies.iter().enumerate() {
-            let Some(buckets) = hist.format_sparse() else {
+    for cpu_id in 0..num_cpu {
+        for (kind, &name) in LATENCY_NAMES.iter().enumerate() {
+            let Some(buckets) = latency_hist(cpu_id, kind).and_then(Hist::format_sparse) else {
                 continue;
             };
-            let name = LATENCY_NAMES.get(kind).copied().unwrap_or("?");
             line(&format!("PERF_HIST,latency,{cpu_id},{name},{buckets}"));
         }
     }
@@ -946,5 +974,31 @@ mod tests {
 
         hist.clear();
         assert_eq!(hist.format_sparse(), None);
+    }
+
+    #[test]
+    fn start_allocates_hist_tables_and_records() {
+        stop();
+        start();
+        let cpu_id = awkernel_lib::cpu::cpu_id();
+        record_state(cpu_id, 1, 64);
+        record_latency(Latency::RunnableToEnqueue, 128);
+        stop();
+
+        assert!(state_hist(cpu_id, 1)
+            .and_then(Hist::format_sparse)
+            .is_some());
+        assert!(latency_hist(cpu_id, Latency::RunnableToEnqueue as usize)
+            .and_then(Hist::format_sparse)
+            .is_some());
+        assert!(state_hist(HIST_CPUS, 1).is_none());
+
+        start();
+        stop();
+        assert_eq!(state_hist(cpu_id, 1).and_then(Hist::format_sparse), None);
+        assert_eq!(
+            latency_hist(cpu_id, Latency::RunnableToEnqueue as usize).and_then(Hist::format_sparse),
+            None
+        );
     }
 }
