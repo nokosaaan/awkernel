@@ -980,6 +980,32 @@ pub fn create_dag() -> Arc<Dag> {
     dags.create()
 }
 
+/// Every edge of every DAG, as `(dag_id, source node ID, target node ID)`,
+/// for the perf report (`PERF_EDGE`).
+#[cfg(feature = "perf_report")]
+pub(crate) fn get_all_dag_edges() -> Vec<(u32, u32, u32)> {
+    let dags = {
+        let mut node = MCSNode::new();
+        let dags = DAGS.lock(&mut node);
+        dags.id_to_dag
+            .iter()
+            .map(|(id, dag)| (*id, dag.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut edges = Vec::new();
+    for (id, dag) in dags {
+        let mut node = MCSNode::new();
+        let graph = dag.graph.lock(&mut node);
+        for e in graph.edge_references() {
+            let source = u32::try_from(e.source().index()).unwrap_or(u32::MAX);
+            let target = u32::try_from(e.target().index()).unwrap_or(u32::MAX);
+            edges.push((id, source, target));
+        }
+    }
+    edges
+}
+
 pub fn get_dag(id: u32) -> Option<Arc<Dag>> {
     let mut node = MCSNode::new();
     let dags = DAGS.lock(&mut node);

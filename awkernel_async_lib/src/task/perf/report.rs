@@ -21,6 +21,8 @@
 //!   response time is `finish - enqueue`.
 //! - **DAG labels** (`PERF_DAG`): a label that an application gives to each
 //!   DAG ID, e.g. the DAG file it was built from.
+//! - **DAG edges** (`PERF_EDGE`): the topology of every DAG, so that the host
+//!   finds the source, the sink and the edges of each DAG from the log alone.
 //! - **Pub/sub timestamps** (`PERF_PUBSUB`): for each message of a DAG
 //!   published or received in the window, keyed by DAG, node and period, the
 //!   time of the first publish and the time the subscriber received all its
@@ -695,7 +697,7 @@ pub fn print_latencies() {
     }
 }
 
-/// Print the DAG labels and every recorded job.
+/// Print the DAG labels, the DAG edges and every recorded job.
 pub fn print_jobs() {
     {
         let mut node = MCSNode::new();
@@ -704,6 +706,11 @@ pub fn print_jobs() {
         for (dag_id, label) in labels.iter() {
             line(&format!("PERF_DAG,{dag_id},{label}"));
         }
+    }
+
+    line("# PERF_EDGE,dag_id,src_node_id,dst_node_id");
+    for (dag_id, src, dst) in crate::dag::get_all_dag_edges() {
+        line(&format!("PERF_EDGE,{dag_id},{src},{dst}"));
     }
 
     let fmt = |ns: u64| {
