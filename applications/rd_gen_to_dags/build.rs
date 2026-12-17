@@ -49,7 +49,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RD_GEN_DAGS_DIR");
 
     let mut files = Vec::new();
-    match env::var("RD_GEN_DAGS_DIR").ok().filter(|dir| !dir.is_empty()) {
+    match env::var("RD_GEN_DAGS_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+    {
         Some(dags_dir) => {
             println!("cargo:rerun-if-changed={dags_dir}");
             collect_dag_yaml_files(Path::new(&dags_dir), &mut files);
