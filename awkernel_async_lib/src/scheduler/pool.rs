@@ -5,9 +5,11 @@
 //! schedulers (the services, the shell, the logger, and other regular tasks),
 //! and the other workers form the DAG pool, whose CPU set the DAG nodes use
 //! ([`global_dag_cpu_set`]). Regular tasks then never run on, preempt, or
-//! wake a CPU of the DAG pool, so they do not disturb the DAGs. On the
-//! 24-CPU x86_64 evaluation machine, CPU 0 is the primary CPU, CPU 23 the
-//! regular pool, and CPUs 1-22 the DAG pool (m = 22).
+//! wake a CPU of the DAG pool, so they do not disturb the DAGs. On a 24-CPU
+//! machine, CPU 0 is the primary CPU, CPU 23 the regular pool, and CPUs 1-22
+//! the DAG pool (m = 22). Without it, the DAG nodes use every worker (CPUs
+//! 1-23, m = 23) and the regular tasks run only where no clustered task does,
+//! because the clustered schedulers come first in `PRIORITY_LIST`.
 //!
 //! The split needs at least two workers (`num_cpu() >= 3`). Without
 //! `dag_pool`, or with fewer workers, every worker belongs to both pools.
