@@ -18,6 +18,11 @@ endif
 ifneq ($(strip $(SYSTEM_SCHED)),)
 export AWKERNEL_SYSTEM_SCHED = $(strip $(SYSTEM_SCHED))
 endif
+
+# Extra cargo flags for the x86_64 kernel build, e.g.
+# EXTRA_FEATURES="--features perf_report,rd_gen_gedf". Cargo adds them to the
+# features of the `x86` alias.
+EXTRA_FEATURES ?=
 ifneq ($(strip $(MAIN_PRIORITY)),)
 export AWKERNEL_MAIN_PRIORITY = $(strip $(MAIN_PRIORITY))
 endif
@@ -145,7 +150,7 @@ check_x86_64:
 	cargo +$(RUSTV) check_x86 $(SCHED_OPT)
 
 kernel-x86_64.elf: FORCE
-	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) x86 $(OPT) $(SCHED_OPT)
+	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) x86 $(OPT) $(SCHED_OPT) $(EXTRA_FEATURES)
 	python3 scripts/embed_debug_info.py $@
 
 x86_64_boot.img: kernel-x86_64.elf

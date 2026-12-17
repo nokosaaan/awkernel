@@ -143,8 +143,18 @@ spinlock = ["awkernel/spinlock"]
 linux = ["awkernel/linux"]
 period-index-propagation = ["awkernel/period-index-propagation"]
 
+# Real-machine evaluation (see kernel/Cargo.toml for each one's doc).
+fix_freq = ["awkernel/fix_freq"]
+perf_report = ["perf", "awkernel/perf_report", "rd_gen_to_dags?/perf_report"]
+# The last worker CPU runs the regular tasks, and the others form the DAG pool.
+dag_pool = ["awkernel_async_lib/dag_pool"]
+
 # Evaluation applications
 rd_gen_to_dags = ["dep:rd_gen_to_dags"]
+# rd_gen_to_dags with global EDF over the DAG pool (no admission test).
+rd_gen_gedf = ["rd_gen_to_dags", "rd_gen_to_dags/gedf", "dag_pool"]
+# rd_gen_to_dags nodes run for their execution time in CPU time.
+rd_gen_cpu_time = ["rd_gen_to_dags", "rd_gen_to_dags/cpu_time_work"]
 autoware = ["dep:autoware"]
 
 # Test applications
@@ -158,6 +168,10 @@ test_async_mutex = ["dep:test_async_mutex"]
 test_measure_channel = ["dep:test_measure_channel"]
 test_measure_channel_heavy = ["dep:test_measure_channel_heavy"]
 test_dag = ["dep:test_dag"]
+# test_dag with a payload on every edge, copied (`Vec<u8>`) or shared
+# (`Arc<Vec<u8>>`); the size is `TEST_DAG_PAYLOAD_BYTES` at build time.
+test_dag_payload = ["test_dag", "test_dag/payload"]
+test_dag_payload_arc = ["test_dag", "test_dag/payload_arc"]
 test_dvfs = ["dep:test_dvfs", "dvfs"]
 test_raspi_dvfs = ["dep:test_raspi_dvfs"]
 test_voluntary_preemption = ["dep:test_voluntary_preemption"]

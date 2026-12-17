@@ -27,6 +27,18 @@ nanoseconds = []
 
 # Scheduler Type
 prioritized_fifo = []
+# Schedule every DAG with global EDF over the DAG pool
+# (`EDF(relative_deadline, global_dag_cpu_set())`), with no admission test.
+# Use with `dag_pool` so that the regular tasks have a CPU of their own.
+gedf = ["awkernel_async_lib/sched_edf"]
+
+# Run each node for its execution time in CPU time (time spent preempted or
+# in interrupts does not count), instead of a fixed amount of work.
+cpu_time_work = ["awkernel_async_lib/cpu_time_work"]
+
+# Label each DAG in the perf report (`PERF_DAG`) with the index of the DAG
+# file it was built from.
+perf_report = ["awkernel_async_lib/perf_report"]
 
 # For test
 std = ["awkernel_lib/std", "awkernel_async_lib/std"]
