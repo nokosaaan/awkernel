@@ -1,3 +1,4 @@
+use crate::config::SERIAL_PORT_BASE as BASE;
 use alloc::boxed::Box;
 use awkernel_drivers::uart::uart_16550;
 use awkernel_lib::console::Console;
@@ -7,8 +8,6 @@ pub struct Uart {
     port: uart_16550::SerialPort,
     enabled: bool,
 }
-
-const BASE: u16 = 0x3F8;
 
 impl Uart {
     const fn new() -> Self {

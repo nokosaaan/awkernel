@@ -219,8 +219,20 @@ pub(super) unsafe fn init() {
         crate::interrupt::enable_irq(irq);
 
         let timer_callback = Box::new(|_irq| {
-            // Re-enable timer.
-            crate::timer::reset(wakeup_interval());
+            // Re-enable the timer only while this CPU sleeps. A worker sleeps
+            // with `sleep(None)`, which does not stop the timer when it wakes
+            // up, so re-arming it unconditionally kept a timer interrupt every
+            // `wakeup_interval()` (100 us on hardware) on every worker for
+            // good, also while it ran tasks: the busy loop of a task became
+            // about 11% slower on the real machine (2026-11-30).
+            // `reset_wakeup_timer()` arms it again whenever an interrupt
+            // handler runs while the CPU sleeps.
+            let state = CPU_SLEEP_TAG[super::cpu_id()].load(Ordering::Relaxed);
+            if state == SleepTag::Waiting as u32 || state == SleepTag::Waking as u32 {
+                crate::timer::reset(wakeup_interval());
+            } else {
+                crate::timer::disable();
+            }
         });
 
         if crate::interrupt::register_handler(irq, "local timer".into(), timer_callback).is_ok() {

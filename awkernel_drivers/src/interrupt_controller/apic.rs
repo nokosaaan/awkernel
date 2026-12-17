@@ -585,15 +585,15 @@ impl awkernel_lib::timer::Timer for TimerXapic {
         let ns = dur.as_nanos();
 
         let initial_count = (self.clock_per_ms as u128) * ns / 1_000_000;
+        // Writing 0 to the initial-count register stops the timer (Intel SDM
+        // Vol. 3A 11.5.4, both one-shot and periodic mode), so a deadline
+        // less than one timer tick ahead would never fire. Round it up to one
+        // tick instead.
         let initial_count = if initial_count > 0xFFFF_FFFF {
             0xFFFF_FFFF
         } else {
-            initial_count as u32
+            (initial_count as u32).max(1)
         };
-
-        if initial_count == 0 {
-            log::warn!("TimerXapic::reset(): initial_count is 0");
-        }
 
         registers::XAPIC_LVT_TIMER.write(
             TIMER_IRQ as u32 | registers::LVT_TIMER_PERIODIC,
@@ -622,15 +622,15 @@ impl awkernel_lib::timer::Timer for TimerX2apic {
         let ns = dur.as_nanos();
 
         let initial_count = (self.clock_per_ms as u128) * ns / 1_000_000;
+        // Writing 0 to the initial-count register stops the timer (Intel SDM
+        // Vol. 3A 11.5.4, both one-shot and periodic mode), so a deadline
+        // less than one timer tick ahead would never fire. Round it up to one
+        // tick instead.
         let initial_count = if initial_count > 0xFFFF_FFFF {
             0xFFFF_FFFF
         } else {
-            initial_count as u64
+            (initial_count as u64).max(1)
         };
-
-        if initial_count == 0 {
-            log::warn!("TimerX2apic::reset(): initial_count is 0");
-        }
 
         unsafe {
             registers::X2APIC_LVT_TIMER

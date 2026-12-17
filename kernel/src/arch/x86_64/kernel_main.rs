@@ -25,7 +25,7 @@ use awkernel_lib::{
     arch::x86_64::{
         acpi::AcpiMapper,
         cpu::set_raw_cpu_id_to_numa,
-        delay::synchronize_tsc,
+        delay::{log_tsc_frequency, synchronize_tsc},
         identity_map::identity_map,
         interrupt_remap::init_interrupt_remap,
         page_allocator::{self, get_page_table, PageAllocator, VecPageAllocator},
@@ -290,6 +290,18 @@ fn kernel_main2(
         wait_forever();
     };
 
+    // `AWKERNEL_MAX_CPUS` (see `config::MAX_CPUS`): keep the APs with the lowest local
+    // APIC IDs so that, with the primary, at most `MAX_CPUS` CPUs come up.
+    if let Some(max_cpus) = crate::config::MAX_CPUS {
+        while non_primary_cpus.len() + 1 > max_cpus {
+            if let Some(dropped) = non_primary_cpus.pop_last() {
+                log::info!("AWKERNEL_MAX_CPUS: leaving AP parked (APIC ID {dropped})");
+            } else {
+                break;
+            }
+        }
+    }
+
     // The backup heap was sized in `kernel_main` for `count_usable_cpus(&acpi)` (an upper
     // bound). The primary heap is sized for the exact `non_primary_cpus.len() + 1`.
     // `count_usable_cpus` is a pure function of the same `acpi` tables, so recomputing it
@@ -399,6 +411,9 @@ fn kernel_main2(
     unsafe { synchronize_tsc(non_primary_cpus.len() + 1) };
 
     log::info!("All CPUs are ready.");
+    // Re-print after the USB serial mirror has started (Step 16), because
+    // machines without COM1 cannot see the Step 10 log. Evaluation only.
+    log_tsc_frequency();
 
     let kernel_info = KernelInfo {
         info: Some(boot_info),
