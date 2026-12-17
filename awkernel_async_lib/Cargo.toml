@@ -71,4 +71,8 @@ cpu_time_work = []
 # Split the worker CPUs: the last one runs the tasks of the non-clustered
 # schedulers, and the others form the DAG pool (see `scheduler::pool`).
 dag_pool = []
+# Release every DAG that one `dag::finish_create_dags` call spawns at the same
+# time: their periodic sources count their periods from one common start (the
+# time of that call) instead of each from its own spawn.
+sync_release = []
 dvfs = []

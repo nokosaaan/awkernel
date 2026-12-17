@@ -1054,9 +1054,36 @@ pub(crate) fn calculate_dag_latest_finish_priority(
     dag_job_timing(dag_info, state).latest_finish_priority(dag_info.dag_id, wake_time)
 }
 
+/// The common start of the periodic sources spawned by the last
+/// [`finish_create_dags`] (`sync_release`): every source counts its periods
+/// from it, so DAGs with the same period are released at the same instants.
+#[cfg(feature = "sync_release")]
+static RELEASE_EPOCH: Mutex<Option<awkernel_lib::time::Instant>> = Mutex::new(None);
+
+/// The interval of a periodic source: from the common start of
+/// [`RELEASE_EPOCH`] with `sync_release` (the start is already past when the
+/// source is spawned, so its first tick is due at once, with the start as its
+/// target), from now otherwise.
+fn source_interval(period: Duration, dag_id: u32) -> crate::time_interval::Interval {
+    #[cfg(feature = "sync_release")]
+    {
+        let mut node = MCSNode::new();
+        let epoch = *RELEASE_EPOCH.lock(&mut node);
+        if let Some(start) = epoch {
+            return crate::time_interval::interval_at(start, period, dag_id);
+        }
+    }
+    interval(period, dag_id)
+}
+
 pub async fn finish_create_dags(dags: &[Arc<Dag>]) -> Result<(), Vec<DagError>> {
     match validate_all_rules(dags) {
         Ok(()) => {
+            #[cfg(feature = "sync_release")]
+            {
+                let mut node = MCSNode::new();
+                *RELEASE_EPOCH.lock(&mut node) = Some(awkernel_lib::time::Instant::now());
+            }
             for dag in dags {
                 spawn_dag(dag).await;
             }
@@ -1569,7 +1596,7 @@ where
     let node_idx = to_node_index(dag_info.node_id);
 
     // Spawning wakes the source before its future is polled.
-    let mut interval = interval(period, dag_info.dag_id);
+    let mut interval = source_interval(period, dag_info.dag_id);
     dag.set_next_release_time(interval.next_tick_target());
 
     // TODO(sykwer): Improve mechanisms to more closely align performance behavior with the DAG scheduling model.

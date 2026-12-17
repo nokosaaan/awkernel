@@ -36,6 +36,10 @@ gedf = ["awkernel_async_lib/sched_edf"]
 # in interrupts does not count), instead of a fixed amount of work.
 cpu_time_work = ["awkernel_async_lib/cpu_time_work"]
 
+# Release all DAGs together: every source counts its period from the same
+# start (`awkernel_async_lib/sync_release`).
+sync_release = ["awkernel_async_lib/sync_release"]
+
 # Label each DAG in the perf report (`PERF_DAG`) with the index of the DAG
 # file it was built from.
 perf_report = ["awkernel_async_lib/perf_report"]

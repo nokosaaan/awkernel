@@ -155,6 +155,8 @@ rd_gen_to_dags = ["dep:rd_gen_to_dags"]
 rd_gen_gedf = ["rd_gen_to_dags", "rd_gen_to_dags/gedf", "dag_pool"]
 # rd_gen_to_dags nodes run for their execution time in CPU time.
 rd_gen_cpu_time = ["rd_gen_to_dags", "rd_gen_to_dags/cpu_time_work"]
+# rd_gen_to_dags DAGs are all released at the same time (one common start).
+rd_gen_sync = ["rd_gen_to_dags", "rd_gen_to_dags/sync_release"]
 autoware = ["dep:autoware"]
 
 # Test applications
