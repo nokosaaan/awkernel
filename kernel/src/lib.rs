@@ -43,7 +43,7 @@ const _: UserMain = || unsafe { __awkernel_user_main() };
 
 static PRIMARY_READY: AtomicBool = AtomicBool::new(false);
 static NUM_READY_WORKER: AtomicU16 = AtomicU16::new(0);
-#[cfg(feature = "period-index-propagation")]
+#[cfg(all(feature = "period-index-propagation", not(feature = "perf_report")))]
 const PERF_PRINT_INTERVAL_SECS: u64 = 30;
 
 /// `main` function is called from each CPU.
@@ -91,11 +91,17 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         // Enable awkernel_lib::cpu::sleep_cpu() and awkernel_lib::cpu::wakeup_cpu().
         unsafe { awkernel_lib::cpu::init_sleep() };
 
-        #[cfg(feature = "period-index-propagation")]
+        #[cfg(all(feature = "period-index-propagation", not(feature = "perf_report")))]
         let mut last_print = awkernel_lib::time::Instant::now();
 
+        #[cfg(feature = "perf_report")]
+        let mut report_window = PerfReportWindow::new();
+
         loop {
-            #[cfg(feature = "period-index-propagation")]
+            #[cfg(feature = "perf_report")]
+            report_window.poll();
+
+            #[cfg(all(feature = "period-index-propagation", not(feature = "perf_report")))]
             if last_print.elapsed().as_secs() >= PERF_PRINT_INTERVAL_SECS {
                 awkernel_async_lib::task::perf::print_timestamp_table();
 
@@ -107,6 +113,9 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
             }
 
             let dur = wake_task(); // Wake executable tasks periodically.
+
+            #[cfg(feature = "perf_report")]
+            let dur = report_window.max_sleep(dur);
 
             // Wake up other CPUs if there are any tasks to run. This runs before
             // the sleep, because `wake_cpu(0)` on CPU 0 does nothing, so a task
@@ -188,11 +197,117 @@ fn init_interrupt() {
     awkernel_lib::interrupt::enable_irq(config::WAKEUP_IRQ);
 }
 
-#[cfg_attr(any(not(feature = "dvfs"), feature = "std"), allow(unused_variables))]
+/// Set up how fast this CPU executes, in this order:
+/// 1. DVFS (`dvfs`): the per-CPU initialization, which requests the minimum
+///    frequency.
+/// 2. `fix_freq`: pin the CPU to its own HWP Guaranteed Performance. This
+///    runs after DVFS so the pin is the final frequency request.
+/// 3. Calibrate `busy_work` at the final frequency. `busy_work::spin_work`
+///    performs a calibrated amount of work, which rd_gen_to_dags uses for the
+///    execution time of its nodes (`task::cpu_time::spin_cpu_time` uses it in
+///    steps too).
 fn init_cpu_execution_speed(cpu_id: usize) {
     #[cfg(all(feature = "dvfs", not(feature = "std")))]
     match unsafe { awkernel_lib::dvfs::cpu_init(cpu_id) } {
         Ok(_) => log::info!("CPU#{cpu_id} Successfully initialized DVFS"),
         Err(e) => log::warn!("CPU#{cpu_id} Failed to initialize DVFS: {e:?}"),
+    }
+
+    #[cfg(all(feature = "fix_freq", target_arch = "x86_64", not(feature = "std")))]
+    {
+        use awkernel_lib::arch::x86_64::{dvfs, hwp};
+
+        match hwp::pin_to_guaranteed() {
+            Ok(levels) => {
+                // HWP transitions take tens of microseconds; settle before measuring.
+                awkernel_lib::delay::wait_millisec(1);
+                let mhz = dvfs::measure_freq_hz(10_000).map_or(0, |hz| hz / 1_000_000);
+                log::info!(
+                    "fix_freq: CPU#{cpu_id} pinned to HWP guaranteed={} (lowest={}, highest={}), measured {mhz} MHz",
+                    levels.guaranteed,
+                    levels.lowest,
+                    levels.highest,
+                );
+            }
+            Err(e) => log::warn!("fix_freq: CPU#{cpu_id} frequency not pinned: {e:?}"),
+        }
+    }
+
+    // `busy_work` needs 64-bit atomics (not on rv32).
+    #[cfg(not(target_has_atomic = "64"))]
+    let _ = cpu_id;
+    #[cfg(target_has_atomic = "64")]
+    match awkernel_lib::busy_work::calibrate_current_cpu() {
+        Some(per_ms) => {
+            log::info!("busy_work: CPU#{cpu_id} calibrated at {per_ms} iterations/ms");
+            // Which hardware thread this is (the x86 APIC ID): SMT siblings
+            // share it but for the lowest bit.
+            log::info!(
+                "cpu: CPU#{cpu_id} raw CPU ID {}",
+                awkernel_lib::cpu::raw_cpu_id()
+            );
+        }
+        None => log::warn!("busy_work: CPU#{cpu_id} could not be calibrated"),
+    }
+}
+
+/// The window of the perf report (`perf_report`): the primary CPU starts
+/// recording `config::PERF_REPORT_DELAY_SECS` after boot, stops after
+/// `config::PERF_REPORT_SECS`, prints the report with the perf print
+/// functions, and reboots the machine (x86_64), so that a real machine
+/// without shell input returns to its own OS by itself.
+#[cfg(feature = "perf_report")]
+struct PerfReportWindow {
+    /// 0: waiting, 1: recording, 2: printed.
+    phase: u8,
+}
+
+#[cfg(feature = "perf_report")]
+impl PerfReportWindow {
+    /// The longest sleep of the primary CPU while the window is not printed
+    /// yet, so that the window opens and closes on time.
+    const MAX_SLEEP: core::time::Duration = core::time::Duration::from_millis(100);
+
+    const fn new() -> Self {
+        Self { phase: 0 }
+    }
+
+    fn max_sleep(&self, dur: Option<core::time::Duration>) -> Option<core::time::Duration> {
+        if self.phase >= 2 {
+            return dur;
+        }
+        Some(dur.map_or(Self::MAX_SLEEP, |dur| dur.min(Self::MAX_SLEEP)))
+    }
+
+    fn poll(&mut self) {
+        use awkernel_async_lib::task::perf::report;
+
+        let now_us = awkernel_lib::delay::uptime();
+        let start_us = config::PERF_REPORT_DELAY_SECS.saturating_mul(1_000_000);
+        let end_us = start_us.saturating_add(config::PERF_REPORT_SECS.saturating_mul(1_000_000));
+
+        match self.phase {
+            0 if now_us >= start_us => {
+                log::info!(
+                    "perf report: recording for {} seconds.",
+                    config::PERF_REPORT_SECS
+                );
+                report::start();
+                self.phase = 1;
+            }
+            1 if now_us >= end_us => {
+                report::stop();
+                report::print();
+                self.phase = 2;
+
+                #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+                {
+                    // Let the UART send the last bytes of its FIFO.
+                    awkernel_lib::delay::wait_millisec(1000);
+                    awkernel_lib::arch::x86_64::power::reboot();
+                }
+            }
+            _ => (),
+        }
     }
 }

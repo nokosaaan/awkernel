@@ -140,6 +140,19 @@ impl_tuple_size!();
 impl_tuple_size!(T1);
 impl_tuple_size!(T1, T2);
 impl_tuple_size!(T1, T2, T3);
+impl_tuple_size!(T1, T2, T3, T4);
+impl_tuple_size!(T1, T2, T3, T4, T5);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15);
+impl_tuple_size!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16);
 
 #[derive(Clone, Debug)]
 pub enum DagError {
@@ -271,6 +284,10 @@ pub struct Dag {
     next_release_time: AtomicU64,
     #[cfg(target_pointer_width = "32")]
     next_release_time: Mutex<u64>,
+
+    /// The same target in nanoseconds, for the job table of the perf report.
+    #[cfg(feature = "perf_report")]
+    next_release_ns: AtomicU64,
 
     #[cfg(feature = "perf")]
     response_info: Mutex<ResponseInfo>,
@@ -600,6 +617,12 @@ impl Dag {
     fn set_next_release_time(&self, target: Instant) {
         let release_time = target.uptime().as_micros() as u64;
 
+        #[cfg(feature = "perf_report")]
+        self.next_release_ns.store(
+            u64::try_from(target.uptime().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+
         #[cfg(target_pointer_width = "64")]
         self.next_release_time
             .store(release_time, Ordering::Release);
@@ -679,6 +702,23 @@ impl Dag {
                     absolute_deadline: saturating_add_us(release_time, relative_deadline),
                 };
                 jobs.insert(job, job_info);
+
+                // The job's release as the scheduler sees it: this runs in the
+                // `wake_task` of the scheduler, after the source has become
+                // runnable and before it is enqueued.
+                #[cfg(feature = "perf_report")]
+                {
+                    let release_ns = self.next_release_ns.load(Ordering::Acquire);
+                    let relative_ns =
+                        u64::try_from(relative_deadline.as_nanos()).unwrap_or(u64::MAX);
+                    crate::task::perf::report::on_job_release(
+                        self.id,
+                        job,
+                        release_ns,
+                        release_ns.saturating_add(relative_ns),
+                    );
+                }
+
                 return JobTimingSnapshot {
                     job: Some(job_info),
                     timing,
@@ -715,6 +755,20 @@ impl Dag {
 
         let mut graph_node = MCSNode::new();
         let mut graph = self.graph.lock(&mut graph_node);
+
+        // The end of a sink callback ends its job (the response time of the
+        // perf report).
+        #[cfg(feature = "perf_report")]
+        if graph
+            .neighbors_directed(node_idx, Direction::Outgoing)
+            .next()
+            .is_none()
+        {
+            if let Some(node_info) = graph.node_weight(node_idx) {
+                crate::task::perf::report::on_job_finish(self.id, node_info.num_finished);
+            }
+        }
+
         let node_info = graph.node_weight_mut(node_idx).unwrap();
         node_info.num_finished += 1;
 
@@ -894,6 +948,8 @@ impl Dags {
                     next_release_time: AtomicU64::new(u64::MAX),
                     #[cfg(target_pointer_width = "32")]
                     next_release_time: Mutex::new(u64::MAX),
+                    #[cfg(feature = "perf_report")]
+                    next_release_ns: AtomicU64::new(u64::MAX),
 
                     #[cfg(feature = "perf")]
                     response_info: Mutex::new(ResponseInfo::new()),
@@ -1416,7 +1472,13 @@ where
 
                 // [end] pubsub communication latency
                 let end = awkernel_lib::time::Instant::now().uptime().as_nanos() as u64;
-                record_subscribe_timestamp(period_index as usize, end, 1, dag_info.node_id.clone());
+                record_subscribe_timestamp(
+                    period_index as usize,
+                    end,
+                    1,
+                    dag_info.dag_id,
+                    dag_info.node_id,
+                );
 
                 if dag.has_stale_deadline(node_idx) {
                     crate::r#yield().await;
@@ -1424,7 +1486,13 @@ where
 
                 let results = f(args);
                 publishers
-                    .send_all_with_period_index(results, 1, period_index as usize, dag_info.node_id)
+                    .send_all_with_period_index(
+                        results,
+                        1,
+                        period_index as usize,
+                        dag_info.dag_id,
+                        dag_info.node_id,
+                    )
                     .await;
             }
 
@@ -1500,7 +1568,13 @@ where
                 }
                 let results = f();
                 publishers
-                    .send_all_with_period_index(results, 0, index, dag_info.node_id)
+                    .send_all_with_period_index(
+                        results,
+                        0,
+                        index,
+                        dag_info.dag_id,
+                        dag_info.node_id,
+                    )
                     .await;
                 increment_period_index(dag_info.dag_id);
             }
@@ -1558,7 +1632,13 @@ where
 
                 // [end] pubsub communication latency
                 let end = awkernel_lib::time::Instant::now().uptime().as_nanos() as u64;
-                record_subscribe_timestamp(period_index as usize, end, 2, dag_info.node_id.clone());
+                record_subscribe_timestamp(
+                    period_index as usize,
+                    end,
+                    2,
+                    dag_info.dag_id,
+                    dag_info.node_id,
+                );
 
                 let timenow = awkernel_lib::time::Instant::now().uptime().as_nanos() as u64;
                 if period_index != 0 {

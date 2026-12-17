@@ -142,4 +142,15 @@ aarch64_virt = [
 ]
 spinlock = ["awkernel_lib/spinlock"]
 linux = []
+
+# Pin every CPU to its own HWP Guaranteed Performance (base clock, no turbo) at
+# boot, so execution speed does not drift with turbo or thermal headroom. Each
+# core uses its own level, so hybrid P/E-cores each run at their own base clock.
+# Off by default; no effect on CPUs without HWP (e.g. QEMU).
+fix_freq = []
+
+# Real-machine evaluation report: record the perf module's statistics for a
+# window after boot (`config::PERF_REPORT_*`), print them from the primary
+# CPU with the perf print functions, and reboot (x86_64).
+perf_report = ["period-index-propagation", "awkernel_async_lib/perf_report"]
 dvfs = ["awkernel_async_lib/dvfs"]

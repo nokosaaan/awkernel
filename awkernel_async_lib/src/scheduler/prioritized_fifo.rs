@@ -5,7 +5,6 @@ use crate::scheduler::{request_preemption, GLOBAL_WAKE_GET_MUTEX};
 use crate::task::{set_current_task, PriorityValue, NUM_TASK_IN_QUEUE};
 use crate::{scheduler::get_priority, task::State};
 use alloc::sync::Arc;
-use awkernel_lib::cpu::num_cpu;
 use awkernel_lib::priority_queue::PriorityQueue;
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
 use core::sync::atomic::Ordering;
@@ -74,7 +73,7 @@ impl Scheduler for PrioritizedFIFOScheduler {
         // NOTE(atsushi421): Currently, preemption is requested regardless of the number of idle CPUs.
         // While this implementation easily prevents priority inversion, it may also cause unnecessary preemption.
         // Therefore, a more sophisticated implementation will be considered in the future.
-        request_preemption(&mut state, &task, None, 0..num_cpu());
+        request_preemption(&mut state, &task, None, super::pool::regular_cpus());
 
         // Every enqueue goes through this function, including the re-wakes
         // that bypass `ArcWake::wake`, so notify the primary CPU here to

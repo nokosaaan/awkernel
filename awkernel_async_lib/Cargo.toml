@@ -60,4 +60,15 @@ spinlock = ["awkernel_lib/spinlock"]
 clippy = []
 perf = []
 period-index-propagation = ["perf"]
+# Evaluation report of the perf module (`task::perf::report`): per-CPU
+# statistics of the scheduling path and per-job response times, recorded for
+# a window and printed by the perf print functions.
+perf_report = ["perf", "period-index-propagation"]
+# Count each task's CPU time and offer `task::cpu_time::spin_cpu_time`, a
+# busy loop that runs for a given amount of CPU time instead of a given
+# amount of calibrated work (see that module).
+cpu_time_work = []
+# Split the worker CPUs: the last one runs the tasks of the non-clustered
+# schedulers, and the others form the DAG pool (see `scheduler::pool`).
+dag_pool = []
 dvfs = []

@@ -9,6 +9,9 @@
 #[cfg(not(feature = "no_preempt"))]
 mod preempt;
 
+#[cfg(feature = "cpu_time_work")]
+pub mod cpu_time;
+
 use crate::scheduler::{self, get_scheduler, Scheduler, SchedulerType};
 use alloc::{
     borrow::Cow,
@@ -49,6 +52,12 @@ pub type TaskResult = Result<(), Cow<'static, str>>;
 
 static TASKS: Mutex<Tasks> = Mutex::new(Tasks::new()); // Set of tasks.
 static RUNNING: [AtomicU32; NUM_MAX_CPU] = array![_ => AtomicU32::new(0); NUM_MAX_CPU]; // IDs of running tasks.
+
+/// Per CPU, the ID of the task whose poll is running (0 if none), for the CPU
+/// time of `cpu_time`: a preemption stops the CPU time of a task only if it
+/// interrupts its poll, and not the bookkeeping of `run_main` around it.
+#[cfg(feature = "cpu_time_work")]
+static POLLING: [AtomicU32; NUM_MAX_CPU] = array![_ => AtomicU32::new(0); NUM_MAX_CPU];
 pub(crate) static MAX_TASK_PRIORITY: u64 = (1 << 56) - 1; // Maximum task priority.
 
 /// Total number of tasks in the queues of the non-clustered schedulers.
@@ -79,6 +88,14 @@ pub struct Task {
     scheduler: &'static dyn Scheduler,
     pub priority: PriorityInfo,
     pub cpu_set: Option<CpuSet>, // The set of cores on which the task may run in clustered scheduling. None if not assigned.
+
+    /// CPU time this task has used so far, in nanoseconds (see `cpu_time`).
+    #[cfg(feature = "cpu_time_work")]
+    pub(crate) exec_ns: core::sync::atomic::AtomicU64,
+
+    /// Timestamps of the scheduling path (see `perf::report::DispatchStamps`).
+    #[cfg(feature = "perf_report")]
+    pub(crate) dispatch_stamps: perf::report::DispatchStamps,
 }
 
 impl Task {
@@ -124,6 +141,9 @@ impl ArcWake for Task {
                 }
                 Initialized | Waiting => {
                     info.state = Runnable;
+
+                    #[cfg(feature = "perf_report")]
+                    self.dispatch_stamps.on_runnable();
                 }
             }
 
@@ -337,6 +357,10 @@ impl Tasks {
                     info,
                     priority: PriorityInfo::new(scheduler.priority(), task_priority),
                     cpu_set,
+                    #[cfg(feature = "cpu_time_work")]
+                    exec_ns: core::sync::atomic::AtomicU64::new(0),
+                    #[cfg(feature = "perf_report")]
+                    dispatch_stamps: perf::report::DispatchStamps::new(),
                 };
 
                 e.insert(Arc::new(task));
@@ -529,6 +553,9 @@ pub mod perf {
     //!   resumed task returns to its own code, keeping per-task execution
     //!   times (measured WCET inputs) clean.
 
+    #[cfg(feature = "perf_report")]
+    pub mod report;
+
     use alloc::boxed::Box;
     use alloc::string::{String, ToString};
     use awkernel_lib::cpu::NUM_MAX_CPU;
@@ -645,6 +672,7 @@ pub mod perf {
     }
 
     impl PubSubTable {
+        #[cfg(not(feature = "perf_report"))]
         #[inline(always)]
         fn flat_index(index: usize, pub_id: usize, node_id: usize) -> usize {
             (index * MAX_PUBSUB * MAX_NODES) + (pub_id * MAX_NODES) + node_id
@@ -660,6 +688,7 @@ pub mod perf {
             (index, pub_id, node_id)
         }
 
+        #[cfg(not(feature = "perf_report"))]
         #[inline(always)]
         fn mark_used(&mut self, index: usize, pub_id: usize, node_id: usize) {
             self.used_indices
@@ -723,7 +752,37 @@ pub mod perf {
         recorder[log_index].entry(dag_id).or_insert(deadline);
     }
 
+    /// Record the publish timestamp of node `node_id` of DAG `dag_id` for period
+    /// `period_index`. With `perf_report`, it goes to the report's table
+    /// (recorded during the window only, keyed by DAG); otherwise to the table
+    /// that [`print_pubsub_table`] prints, which ignores `dag_id`.
     pub fn record_publish_timestamp(
+        period_index: usize,
+        new_timestamp: u64,
+        pub_id: u32,
+        dag_id: u32,
+        node_id: u32,
+    ) {
+        #[cfg(feature = "perf_report")]
+        {
+            report::record_pubsub(
+                report::PubSub::Publish,
+                period_index,
+                new_timestamp,
+                pub_id,
+                dag_id,
+                node_id,
+            );
+        }
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let _ = dag_id;
+            record_publish_timestamp_table(period_index, new_timestamp, pub_id, node_id);
+        }
+    }
+
+    #[cfg(not(feature = "perf_report"))]
+    fn record_publish_timestamp_table(
         period_index: usize,
         new_timestamp: u64,
         pub_id: u32,
@@ -761,7 +820,37 @@ pub mod perf {
         }
     }
 
+    /// Record the subscribe timestamp of node `node_id` of DAG `dag_id` for period
+    /// `period_index`. With `perf_report`, it goes to the report's table
+    /// (recorded during the window only, keyed by DAG); otherwise to the table
+    /// that [`print_pubsub_table`] prints, which ignores `dag_id`.
     pub fn record_subscribe_timestamp(
+        period_index: usize,
+        new_timestamp: u64,
+        sub_id: u32,
+        dag_id: u32,
+        node_id: u32,
+    ) {
+        #[cfg(feature = "perf_report")]
+        {
+            report::record_pubsub(
+                report::PubSub::Subscribe,
+                period_index,
+                new_timestamp,
+                sub_id,
+                dag_id,
+                node_id,
+            );
+        }
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let _ = dag_id;
+            record_subscribe_timestamp_table(period_index, new_timestamp, sub_id, node_id);
+        }
+    }
+
+    #[cfg(not(feature = "perf_report"))]
+    fn record_subscribe_timestamp_table(
         period_index: usize,
         new_timestamp: u64,
         sub_id: u32,
@@ -1006,6 +1095,9 @@ pub mod perf {
         if start > 0 && start <= end {
             let diff = end - start;
 
+            #[cfg(feature = "perf_report")]
+            report::record_state(cpu_id, state.clone() as usize, diff);
+
             match state {
                 PerfState::Kernel => unsafe {
                     let t = read_volatile(&KERNEL_TIME[cpu_id]);
@@ -1069,6 +1161,9 @@ pub mod perf {
             write_volatile(&mut PERF_COUNT[cpu_id], c + 1);
             let wcet = read_volatile(&PERF_WCET[cpu_id]);
             write_volatile(&mut PERF_WCET[cpu_id], wcet.max(cnt - end));
+
+            #[cfg(feature = "perf_report")]
+            report::record_state(cpu_id, report::STATE_PERF, cnt - end);
 
             // State transition.
             write_volatile(&mut START_TIME[cpu_id], cnt);
@@ -1379,8 +1474,26 @@ pub fn run_main() {
                     #[cfg(feature = "perf")]
                     perf::start_task();
 
+                    #[cfg(feature = "perf_report")]
+                    task.dispatch_stamps.on_dispatch();
+
+                    // The CPU time of this poll (see `cpu_time`). `POLLING`
+                    // tells a preemption that it stops the poll.
+                    #[cfg(feature = "cpu_time_work")]
+                    {
+                        POLLING[awkernel_lib::cpu::cpu_id()].store(task.id, Ordering::Relaxed);
+                        cpu_time::slice_start(task.exec_ns.load(Ordering::Relaxed));
+                    }
+
                     #[allow(clippy::let_and_return)]
                     let result = guard.poll_unpin(&mut ctx);
+
+                    // The poll may end on another CPU than it started on.
+                    #[cfg(feature = "cpu_time_work")]
+                    {
+                        task.exec_ns.store(cpu_time::slice_end(), Ordering::Relaxed);
+                        POLLING[awkernel_lib::cpu::cpu_id()].store(0, Ordering::Relaxed);
+                    }
 
                     #[cfg(feature = "perf")]
                     perf::start_kernel();
@@ -1741,7 +1854,10 @@ pub fn wake_workers() {
         // Even if there are no global tasks left, keep scanning: a
         // higher-numbered CPU may still have clustered tasks waiting and
         // skipping the rest would leave it asleep (lost wakeup).
-        if num_tasks == 0 {
+        //
+        // A CPU of the DAG pool runs no task of the non-clustered
+        // schedulers (see `scheduler::pool`).
+        if num_tasks == 0 || !crate::scheduler::pool::is_regular_candidate(i) {
             continue;
         }
 

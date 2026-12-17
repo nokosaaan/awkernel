@@ -17,7 +17,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 use awkernel_lib::{
-    cpu::{num_cpu, CpuSet, NUM_MAX_CPU},
+    cpu::{CpuSet, NUM_MAX_CPU},
     priority_queue::HIGHEST_PRIORITY,
     sync::mutex::{MCSNode, Mutex},
     verified::delta_list::DeltaList,
@@ -35,6 +35,8 @@ mod gedf;
 #[cfg(feature = "sched_llft")]
 mod llft;
 pub(super) mod panicked;
+pub(crate) mod pool;
+pub use pool::global_dag_cpu_set;
 #[cfg(feature = "sched_prioritized_fifo")]
 mod prioritized_fifo;
 #[cfg(feature = "sched_prioritized_rr")]
@@ -474,7 +476,7 @@ fn claim_victim_of(state: &mut SchedState, claimant: Claimant) -> Option<Claiman
 
     match task.cpu_set {
         Some(cpu_set) => claim_victim(state, &task, key, cpu_set.iter()),
-        None => claim_victim(state, &task, key, 0..num_cpu()),
+        None => claim_victim(state, &task, key, pool::regular_cpus()),
     }
 }
 
@@ -662,6 +664,20 @@ pub(crate) fn clustered_queued_cpu_mask() -> CpuSet {
 /// Get the next executable task.
 #[inline]
 pub(crate) fn get_next_task() -> Option<Arc<Task>> {
+    let task = take_next_task();
+
+    #[cfg(feature = "perf_report")]
+    if let Some(task) = &task {
+        task.dispatch_stamps
+            .on_dequeue(crate::task::perf::report::Route::Queue);
+    }
+
+    task
+}
+
+/// The body of [`get_next_task`].
+#[inline]
+fn take_next_task() -> Option<Arc<Task>> {
     let mut node = MCSNode::new();
     let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
 
@@ -696,6 +712,12 @@ pub(crate) fn get_next_task() -> Option<Arc<Task>> {
         if task.is_some() {
             return task;
         }
+    }
+
+    // A CPU of the DAG pool runs no task of the non-clustered schedulers
+    // (see `pool`).
+    if !pool::is_regular_candidate(awkernel_lib::cpu::cpu_id()) {
+        return None;
     }
 
     // Skip the clustered prefix: it was either just tried above and returned
@@ -745,6 +767,20 @@ fn withdraw_preemption_request(state: &mut SchedState, cpu_id: usize) -> Option<
 /// with `GLOBAL_WAKE_GET_MUTEX` and the lock of the run queue held.
 #[cfg(not(feature = "no_preempt"))]
 pub(crate) fn get_next_task_if(pred: impl Fn(PriorityValue) -> bool) -> Option<Arc<Task>> {
+    let task = take_next_task_if(pred);
+
+    #[cfg(feature = "perf_report")]
+    if let Some(task) = &task {
+        task.dispatch_stamps
+            .on_dequeue(crate::task::perf::report::Route::Preempt);
+    }
+
+    task
+}
+
+/// The body of [`get_next_task_if`].
+#[cfg(not(feature = "no_preempt"))]
+fn take_next_task_if(pred: impl Fn(PriorityValue) -> bool) -> Option<Arc<Task>> {
     let mut node = MCSNode::new();
     let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
 
@@ -780,7 +816,15 @@ pub(crate) fn get_next_task_if(pred: impl Fn(PriorityValue) -> bool) -> Option<A
 
     let mut next = None;
 
-    for scheduler_type in &PRIORITY_LIST[first..] {
+    // A CPU of the DAG pool takes no task of the non-clustered schedulers
+    // (see `pool`).
+    let last = if pool::is_regular_candidate(awkernel_lib::cpu::cpu_id()) {
+        PRIORITY_LIST.len()
+    } else {
+        get_num_clustered_schedulers()
+    };
+
+    for scheduler_type in PRIORITY_LIST.get(first..last).unwrap_or(&[]) {
         match get_scheduler(scheduler_type).get_next_if(&pred) {
             ConditionalNext::Empty => (),
             ConditionalNext::Rejected => break,
@@ -1097,7 +1141,7 @@ fn rotate_expired_tasks() -> Option<Duration> {
         return None;
     }
 
-    (1..num_cpu())
+    (1..awkernel_lib::cpu::num_cpu())
         .filter_map(|cpu_id| {
             let task_id = get_current_task(cpu_id)?;
             match get_scheduler_type_by_task_id(task_id)? {

@@ -50,7 +50,16 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let wake_time = awkernel_lib::delay::uptime();
+
+            // The job that this wake releases, if any (see
+            // `perf::report::take_release`).
+            #[cfg(feature = "perf_report")]
+            crate::task::perf::report::clear_release();
+
             let (absolute_deadline, ordering_time) = O::ready_priority(&info, wake_time);
+
+            #[cfg(feature = "perf_report")]
+            let release = crate::task::perf::report::take_release();
 
             // `PriorityInfo` cannot hold a later time. `get_next_if` and
             // `get_claimed_if` derive the priority from the key, so the key
@@ -61,8 +70,18 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
             task.priority
                 .update_priority_info(self.priority, MAX_TASK_PRIORITY - ordering_time);
             info.update_absolute_deadline(absolute_deadline);
-            (ordering_time, wake_time)
+
+            #[cfg(feature = "perf_report")]
+            {
+                ((ordering_time, wake_time), release)
+            }
+            #[cfg(not(feature = "perf_report"))]
+            {
+                (ordering_time, wake_time)
+            }
         };
+        #[cfg(feature = "perf_report")]
+        let (key, release) = key;
 
         // `Tasks::spawn` is the single point that validates and normalizes the
         // set (masking to worker cores, falling back to all workers when empty).
@@ -88,6 +107,15 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
                 .expect("clustered scheduler: failed to push a task")
         };
 
+        #[cfg(feature = "perf_report")]
+        {
+            let now = u64::try_from(awkernel_lib::delay::uptime_nano()).unwrap_or(u64::MAX);
+            task.dispatch_stamps.on_enqueue(now);
+            if let Some(release) = release {
+                crate::task::perf::report::on_source_enqueue(release, now);
+            }
+        }
+
         // The victim is the CPU of the set whose task has the lowest
         // priority, among the busy CPUs and the CPUs that hold a claim (see
         // `request_preemption`). An idle CPU in the set does not stop the
@@ -97,7 +125,17 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
         //
         // The key is recorded with the request, so that the victim takes
         // this task and not another task that claimed another CPU.
+        #[cfg(feature = "perf_report")]
+        let decision_start = awkernel_lib::delay::uptime_nano();
+
         request_preemption(&mut state, &task, Some(key), cpu_set.iter());
+
+        #[cfg(feature = "perf_report")]
+        crate::task::perf::report::record_latency(
+            crate::task::perf::report::Latency::PreemptionDecision,
+            u64::try_from(awkernel_lib::delay::uptime_nano().saturating_sub(decision_start))
+                .unwrap_or(u64::MAX),
+        );
 
         // Every enqueue goes through this function, including the re-wakes
         // that bypass `ArcWake::wake`, so notify the primary CPU here to

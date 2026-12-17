@@ -12,6 +12,9 @@ pub mod addr;
 pub mod allocator;
 pub mod arch;
 pub mod barrier;
+// Needs 64-bit atomics (not on rv32).
+#[cfg(target_has_atomic = "64")]
+pub mod busy_work;
 pub mod config;
 pub mod console;
 pub mod cpu;

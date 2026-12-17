@@ -59,6 +59,25 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
 
     let mut current_ctx = thread::take_current_context();
 
+    // [pause] Stop the CPU time of the task if the preemption interrupts its
+    // poll, and keep it on this stack for the resume below (see
+    // `task::cpu_time`).
+    #[cfg(feature = "cpu_time_work")]
+    let current_task_id = current_task.id;
+    #[cfg(feature = "cpu_time_work")]
+    let was_polling = super::POLLING[cpu_id].load(Ordering::Relaxed) == current_task_id;
+    #[cfg(feature = "cpu_time_work")]
+    let exec_ns = if was_polling {
+        let total = super::cpu_time::slice_end();
+        current_task.exec_ns.store(total, Ordering::Relaxed);
+        super::POLLING[cpu_id].store(0, Ordering::Relaxed);
+        total
+    } else {
+        0
+    };
+    #[cfg(feature = "perf_report")]
+    let resumed_task = current_task.clone();
+
     {
         let mut node = MCSNode::new();
         let mut info = current_task.info.lock(&mut node);
@@ -97,6 +116,16 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     // The switch aftermath is done; from here on this task runs its own code.
     #[cfg(feature = "perf")]
     super::perf::start_task();
+
+    #[cfg(feature = "perf_report")]
+    resumed_task.dispatch_stamps.on_dispatch();
+
+    // [resume] The poll goes on, possibly on another CPU.
+    #[cfg(feature = "cpu_time_work")]
+    if was_polling {
+        super::POLLING[awkernel_lib::cpu::cpu_id()].store(current_task_id, Ordering::Relaxed);
+        super::cpu_time::slice_start(exec_ns);
+    }
 }
 
 fn re_schedule() {

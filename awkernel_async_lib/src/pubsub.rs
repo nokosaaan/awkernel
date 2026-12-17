@@ -409,10 +409,17 @@ where
     }
 
     #[cfg(feature = "period-index-propagation")]
-    pub async fn send_with_period_index(&self, data: T, pub_id: u32, index: usize, node_id: u32) {
+    pub async fn send_with_period_index(
+        &self,
+        data: T,
+        pub_id: u32,
+        index: usize,
+        dag_id: u32,
+        node_id: u32,
+    ) {
         // [start] pubsub communication latency
         let start = awkernel_lib::time::Instant::now().uptime().as_nanos() as u64;
-        record_publish_timestamp(index, start, pub_id, node_id);
+        record_publish_timestamp(index, start, pub_id, dag_id, node_id);
         let period_index = match u32::try_from(index) {
             Ok(period_index) => period_index,
             Err(_) => {
@@ -472,7 +479,7 @@ mod period_index_propagation_tests {
     fn send_with_period_index_propagates_period_index_to_receiver() {
         block_on(async {
             let (publisher, subscriber) = create_pubsub::<u32>(Attribute::default());
-            publisher.send_with_period_index(42, 1, 7, 99).await;
+            publisher.send_with_period_index(42, 1, 7, 5, 99).await;
 
             let received = subscriber.recv().await;
             assert_eq!(received.data, 42);
@@ -486,8 +493,8 @@ mod period_index_propagation_tests {
             let (publisher1, subscriber1) = create_pubsub::<u32>(Attribute::default());
             let (publisher2, subscriber2) = create_pubsub::<u32>(Attribute::default());
 
-            publisher1.send_with_period_index(10, 11, 3, 21).await;
-            publisher2.send_with_period_index(20, 12, 3, 22).await;
+            publisher1.send_with_period_index(10, 11, 3, 100, 21).await;
+            publisher2.send_with_period_index(20, 12, 3, 100, 22).await;
 
             let ((value1, value2), period_index) = (subscriber1, subscriber2)
                 .recv_all_with_period_index()
@@ -885,6 +892,7 @@ pub trait MultipleSender {
         item: Self::Item,
         pub_id: u32,
         index: usize,
+        dag_id: u32,
         node_id: u32,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
@@ -950,6 +958,20 @@ impl_tuple_to_pub_sub!();
 impl_tuple_to_pub_sub!(A);
 impl_tuple_to_pub_sub!(A, B);
 impl_tuple_to_pub_sub!(A, B, C);
+// RD-Gen nodes fan out to up to 16 successors.
+impl_tuple_to_pub_sub!(T0, T1, T2, T3);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+impl_tuple_to_pub_sub!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15);
 
 macro_rules! impl_async_receiver_for_tuple {
     () => {
@@ -981,6 +1003,7 @@ macro_rules! impl_async_receiver_for_tuple {
                 _item: Self::Item,
                 _pub_id: u32,
                 _index: usize,
+                _dag_id: u32,
                 _node_id: u32,
             ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
                 Box::pin(async move{})
@@ -1052,13 +1075,14 @@ macro_rules! impl_async_receiver_for_tuple {
                 item: Self::Item,
                 pub_id: u32,
                 index: usize,
+                dag_id: u32,
                 node_id: u32,
             ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
                 let ($($idx,)+) = self;
                 let ($($idx2,)+) = item;
                 Box::pin(async move {
                     $(
-                        $idx.send_with_period_index($idx2, pub_id, index, node_id).await;
+                        $idx.send_with_period_index($idx2, pub_id, index, dag_id, node_id).await;
                     )+
                 })
             }
@@ -1070,6 +1094,157 @@ impl_async_receiver_for_tuple!();
 impl_async_receiver_for_tuple!((A, a, p));
 impl_async_receiver_for_tuple!((A, a, p), (B, b, q));
 impl_async_receiver_for_tuple!((A, a, p), (B, b, q), (C, c, r));
+impl_async_receiver_for_tuple!((T0, v0, p0), (T1, v1, p1), (T2, v2, p2), (T3, v3, p3));
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9),
+    (T10, v10, p10)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9),
+    (T10, v10, p10),
+    (T11, v11, p11)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9),
+    (T10, v10, p10),
+    (T11, v11, p11),
+    (T12, v12, p12)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9),
+    (T10, v10, p10),
+    (T11, v11, p11),
+    (T12, v12, p12),
+    (T13, v13, p13)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9),
+    (T10, v10, p10),
+    (T11, v11, p11),
+    (T12, v12, p12),
+    (T13, v13, p13),
+    (T14, v14, p14)
+);
+impl_async_receiver_for_tuple!(
+    (T0, v0, p0),
+    (T1, v1, p1),
+    (T2, v2, p2),
+    (T3, v3, p3),
+    (T4, v4, p4),
+    (T5, v5, p5),
+    (T6, v6, p6),
+    (T7, v7, p7),
+    (T8, v8, p8),
+    (T9, v9, p9),
+    (T10, v10, p10),
+    (T11, v11, p11),
+    (T12, v12, p12),
+    (T13, v13, p13),
+    (T14, v14, p14),
+    (T15, v15, p15)
+);
 
 #[cfg(test)]
 mod tests {
