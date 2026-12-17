@@ -171,8 +171,8 @@ test_async_mutex = ["dep:test_async_mutex"]
 test_measure_channel = ["dep:test_measure_channel"]
 test_measure_channel_heavy = ["dep:test_measure_channel_heavy"]
 test_dag = ["dep:test_dag"]
-# test_dag with a payload on every edge, copied (`Vec<u8>`) or shared
-# (`Arc<Vec<u8>>`); the size is `TEST_DAG_PAYLOAD_BYTES` at build time.
+# test_dag with a payload on every edge, copied (`[u8; N]`) or shared
+# (`Arc<[u8; N]>`); N is `TEST_DAG_PAYLOAD_BYTES` at build time.
 test_dag_payload = ["test_dag", "test_dag/payload"]
 test_dag_payload_arc = ["test_dag", "test_dag/payload_arc"]
 test_dvfs = ["dep:test_dvfs", "dvfs"]

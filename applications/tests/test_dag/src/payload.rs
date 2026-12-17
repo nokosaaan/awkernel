@@ -3,10 +3,15 @@
 //! The same DAG shape as the default `test_dag` (source -> node1 -> node2 /
 //! node3 -> sink), with a `PAYLOAD_BYTES`-byte payload on every edge:
 //!
-//! - `payload`: the payload is a `Vec<u8>`, so the publisher copies it for
-//!   every subscriber (`Publisher::send` clones the message).
-//! - `payload_arc`: the payload is an `Arc<Vec<u8>>`, so only the pointer is
-//!   copied (zero-copy in the single address space).
+//! - `payload`: the payload is a `[u8; PAYLOAD_BYTES]` passed by value, so
+//!   the bytes are copied whenever the message is cloned or moved (the
+//!   publisher clones it for every subscriber).
+//! - `payload_arc`: the payload is an `Arc<[u8; PAYLOAD_BYTES]>`, so only the
+//!   pointer is copied (zero-copy in the single address space).
+//!
+//! Both are the message types of the RTNS/ECRTS evaluation on the Raspberry
+//! Pi 4. The period number is not part of the message: the kernel carries it
+//! (`period-index-propagation`), so a message is exactly `PAYLOAD_BYTES`.
 //!
 //! The latency itself is recorded by the kernel (`PERF_PUBSUB` in the perf
 //! report: publish time right before the send, subscribe time right after
@@ -14,7 +19,7 @@
 //! forward the payload. Nothing is logged per period, to keep the serial
 //! port quiet during the trace window.
 
-use alloc::{borrow::Cow, vec, vec::Vec};
+use alloc::{borrow::Cow, vec};
 use awkernel_async_lib::{
     dag::{create_dag, finish_create_dags},
     scheduler::SchedulerType,
@@ -33,15 +38,26 @@ const PERIOD: Duration = Duration::from_millis(100);
 const RELATIVE_DEADLINE: Duration = PERIOD;
 
 #[cfg(feature = "payload_arc")]
-type Payload = alloc::sync::Arc<Vec<u8>>;
+type Payload = alloc::sync::Arc<[u8; PAYLOAD_BYTES]>;
 #[cfg(not(feature = "payload_arc"))]
-type Payload = Vec<u8>;
+type Payload = [u8; PAYLOAD_BYTES];
 
 fn make_payload() -> Payload {
-    let data = vec![0xA5u8; PAYLOAD_BYTES];
+    let data = [0xA5u8; PAYLOAD_BYTES];
     #[cfg(feature = "payload_arc")]
     let data = alloc::sync::Arc::new(data);
     data
+}
+
+/// node1 forwards its input on both outputs: a copy of the bytes for
+/// `[u8; N]`, a second reference for `Arc`.
+#[cfg(feature = "payload_arc")]
+fn fork(p: Payload) -> (Payload, Payload) {
+    (p.clone(), p)
+}
+#[cfg(not(feature = "payload_arc"))]
+fn fork(p: Payload) -> (Payload, Payload) {
+    (p, p)
 }
 
 const fn parse_usize_or(value: Option<&str>, default: usize) -> usize {
@@ -80,9 +96,9 @@ pub async fn run() {
     log::info!(
         "test_dag payload: {PAYLOAD_BYTES} bytes, {}, period {} ms",
         if cfg!(feature = "payload_arc") {
-            "Arc<Vec<u8>> (shared)"
+            "Arc<[u8; N]> (shared)"
         } else {
-            "Vec<u8> (copied)"
+            "[u8; N] (copied)"
         },
         PERIOD.as_millis()
     );
@@ -101,7 +117,7 @@ pub async fn run() {
 
     dag.register_reactor::<_, (Payload,), (Payload, Payload)>(
         "payload_node1".into(),
-        |(p,): (Payload,)| -> (Payload, Payload) { (p.clone(), p) },
+        |(p,): (Payload,)| -> (Payload, Payload) { fork(p) },
         vec![Cow::from("payload0")],
         vec![Cow::from("payload1"), Cow::from("payload2")],
         edf(),
