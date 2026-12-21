@@ -156,7 +156,9 @@ impl DagEvEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::trace::{DagJobEvent, DpSwitchEvent, DAG_EV_NODE_DONE, DAG_EV_RELEASE};
+    use crate::task::perf::timeline::{
+        DagJobEvent, DpSwitchEvent, DAG_EV_NODE_DONE, DAG_EV_RELEASE,
+    };
 
     // The same vectors are checked by the host decoder's self-test
     // (`awkernel_script/trace_view/trace_log.py --self-test`); keep the two

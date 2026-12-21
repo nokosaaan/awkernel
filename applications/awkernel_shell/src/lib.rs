@@ -73,15 +73,19 @@ async fn console_handler() -> TaskResult {
     ];
 
     #[cfg(feature = "perf")]
+    functions.push(Box::new(PerfFfi));
+
+    #[cfg(feature = "perf_timeline")]
     {
-        functions.push(Box::new(PerfFfi));
         functions.push(Box::new(TraceStartFfi));
         functions.push(Box::new(TraceStopFfi));
         functions.push(Box::new(TraceFfi));
     }
 
-    let code = if cfg!(feature = "perf") {
+    let code = if cfg!(feature = "perf_timeline") {
         format!("{CODE}\r\n{PERF_CODE}\r\n{TRACE_CODE}")
+    } else if cfg!(feature = "perf") {
+        format!("{CODE}\r\n{PERF_CODE}")
     } else {
         CODE.to_string()
     };
@@ -232,8 +236,10 @@ fn help_ffi() {
     lines.push_str("(shutdown)  ; power off (raspi and x86_64 systems)\r\n");
 
     #[cfg(feature = "perf")]
+    lines.push_str("(perf)      ; print performance information\r\n");
+
+    #[cfg(feature = "perf_timeline")]
     {
-        lines.push_str("(perf)      ; print performance information\r\n");
         lines.push_str("(trace_start) ; start recording task execution trace\r\n");
         lines.push_str("(trace_stop)  ; stop recording task execution trace\r\n");
         lines.push_str("(trace)     ; dump recorded trace (for plot_trace.py)\r\n");
@@ -375,26 +381,26 @@ fn perf_ffi() {
     }
 }
 
-#[cfg(feature = "perf")]
+#[cfg(feature = "perf_timeline")]
 #[embedded]
 fn trace_start_ffi() {
-    awkernel_async_lib::task::trace::start();
+    awkernel_async_lib::task::perf::timeline::start();
     console::print("trace started\r\n");
 }
 
-#[cfg(feature = "perf")]
+#[cfg(feature = "perf_timeline")]
 #[embedded]
 fn trace_stop_ffi() {
-    awkernel_async_lib::task::trace::stop();
+    awkernel_async_lib::task::perf::timeline::stop();
     console::print("trace stopped\r\n");
 }
 
-#[cfg(feature = "perf")]
+#[cfg(feature = "perf_timeline")]
 #[embedded]
 fn trace_ffi() {
-    // Dump logic lives in the trace module so the boot-time auto-trace task
-    // (real hardware, no shell input) can reuse it.
-    awkernel_async_lib::task::trace::dump_to_console();
+    // Dump logic lives in the timeline module so the perf report window
+    // (`perf_report`, real hardware without shell input) can reuse it.
+    awkernel_async_lib::task::perf::timeline::dump_to_console();
 }
 
 fn print_tasks() {

@@ -22,4 +22,7 @@ default-features = false
 
 [features]
 perf = []
+# The trace commands `(trace_start)`, `(trace_stop)` and `(trace)` of the
+# timeline (`awkernel_async_lib::task::perf::timeline`).
+perf_timeline = ["perf", "awkernel_async_lib/perf_timeline"]
 dvfs = ["awkernel_async_lib/dvfs"]

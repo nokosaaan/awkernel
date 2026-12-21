@@ -374,8 +374,24 @@ pub(crate) fn clustered_queued_cpu_mask() -> CpuSet {
 /// Get the next executable task.
 #[inline]
 pub(crate) fn get_next_task() -> Option<Arc<Task>> {
+    let task = take_next_task();
+
+    // `run_main` takes the task when it looks for its next task (route
+    // `queue` of the scheduling path).
+    #[cfg(feature = "perf_report")]
+    if let Some(task) = &task {
+        task.dispatch_stamps
+            .on_dequeue(crate::task::perf::report::Route::Queue);
+    }
+
+    task
+}
+
+/// The body of [`get_next_task`].
+#[inline]
+fn take_next_task() -> Option<Arc<Task>> {
     let cpu_id = awkernel_lib::cpu::cpu_id();
-    // DAG-Fluid switch latency breakdown (idle path, `perf` only): no-ops
+    // DAG-Fluid switch latency breakdown (idle path, `perf_timeline` only): no-ops
     // unless this CPU has an open switch record.
     dp_wrap::dp_switch::measure::mark(cpu_id, dp_wrap::dp_switch::measure::ENTERED);
 
@@ -438,6 +454,94 @@ pub(crate) fn get_next_task() -> Option<Arc<Task>> {
     PRIORITY_LIST[get_num_dag_pool_schedulers() + get_num_clustered_schedulers()..]
         .iter()
         .find_map(|scheduler_type| get_scheduler(scheduler_type).get_next())
+}
+
+/// The hooks of the perf report (`perf_report`) on the wake path of the DAG
+/// schedulers. Without `perf_report` they do nothing.
+///
+/// A wake calls [`begin`](perf_wake::begin) before it computes the deadline
+/// of the task (which may release a DAG job, see
+/// `dag::calculate_and_update_dag_deadline`), [`take`](perf_wake::take)
+/// right after it in the same critical section, and then
+/// [`enqueue_and_decide`](perf_wake::enqueue_and_decide) around its
+/// `invoke_preemption`, or [`enqueue`](perf_wake::enqueue) where it queues
+/// the task without one.
+pub(crate) mod perf_wake {
+    use crate::task::Task;
+
+    /// The job that a wake released, if any.
+    #[cfg(feature = "perf_report")]
+    pub(crate) type Released = Option<crate::task::perf::report::Release>;
+    /// Nothing to carry without `perf_report`.
+    #[cfg(not(feature = "perf_report"))]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Released;
+
+    #[cfg(feature = "perf_report")]
+    #[inline(always)]
+    fn now_ns() -> u64 {
+        u64::try_from(awkernel_lib::delay::uptime_nano()).unwrap_or(u64::MAX)
+    }
+
+    /// Forget the job released on this CPU before the deadline is computed.
+    #[inline(always)]
+    pub(crate) fn begin() {
+        #[cfg(feature = "perf_report")]
+        crate::task::perf::report::clear_release();
+    }
+
+    /// The job that the deadline computation since [`begin`] released.
+    #[inline(always)]
+    pub(crate) fn take() -> Released {
+        #[cfg(feature = "perf_report")]
+        {
+            crate::task::perf::report::take_release()
+        }
+        #[cfg(not(feature = "perf_report"))]
+        {
+            Released
+        }
+    }
+
+    /// `task` enters the ready set of its scheduler now: stamp its enqueue,
+    /// and the enqueue of the job's source if this wake released a job.
+    #[inline(always)]
+    pub(crate) fn enqueue(task: &Task, released: Released) {
+        #[cfg(feature = "perf_report")]
+        {
+            let now = now_ns();
+            task.dispatch_stamps.on_enqueue(now);
+            if let Some(release) = released {
+                crate::task::perf::report::on_source_enqueue(release, now);
+            }
+        }
+        #[cfg(not(feature = "perf_report"))]
+        let _ = (task, released);
+    }
+
+    /// [`enqueue`], then run `decide` (the scheduler's `invoke_preemption`)
+    /// and record its time as the preemption decision.
+    #[inline(always)]
+    pub(crate) fn enqueue_and_decide(
+        task: &Task,
+        released: Released,
+        decide: impl FnOnce() -> bool,
+    ) -> bool {
+        enqueue(task, released);
+
+        #[cfg(feature = "perf_report")]
+        {
+            let start = now_ns();
+            let preempted = decide();
+            crate::task::perf::report::record_latency(
+                crate::task::perf::report::Latency::PreemptionDecision,
+                now_ns().saturating_sub(start),
+            );
+            preempted
+        }
+        #[cfg(not(feature = "perf_report"))]
+        decide()
+    }
 }
 
 /// The result of [`Scheduler::get_next_if`].

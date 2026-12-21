@@ -9,9 +9,6 @@
 #[cfg(not(feature = "no_preempt"))]
 mod preempt;
 
-#[cfg(feature = "perf")]
-pub mod trace;
-
 #[cfg(feature = "cpu_time_work")]
 pub mod cpu_time;
 
@@ -176,6 +173,10 @@ pub struct Task {
     /// CPU time this task has used so far, in nanoseconds (see `cpu_time`).
     #[cfg(feature = "cpu_time_work")]
     pub(crate) exec_ns: AtomicU64,
+
+    /// Timestamps of the scheduling path (see `perf::report::DispatchStamps`).
+    #[cfg(feature = "perf_report")]
+    pub(crate) dispatch_stamps: perf::report::DispatchStamps,
 }
 
 impl Task {
@@ -262,6 +263,9 @@ impl ArcWake for Task {
                 }
                 Initialized | Waiting => {
                     info.state = Runnable;
+
+                    #[cfg(feature = "perf_report")]
+                    self.dispatch_stamps.on_runnable();
                 }
             }
 
@@ -616,6 +620,8 @@ impl Tasks {
                     cpu_set,
                     #[cfg(feature = "cpu_time_work")]
                     exec_ns: AtomicU64::new(0),
+                    #[cfg(feature = "perf_report")]
+                    dispatch_stamps: perf::report::DispatchStamps::new(),
                 };
 
                 e.insert(Arc::new(task));
@@ -845,6 +851,13 @@ pub mod perf {
     //!   resumed task returns to its own code, keeping per-task execution
     //!   times (measured WCET inputs) clean.
 
+    #[cfg(feature = "perf_report")]
+    pub mod report;
+    /// The per-CPU execution timeline (`TRACE_*`), with the DAG-Fluid
+    /// measurements (switches, slots, DAG job events). See `timeline`.
+    #[cfg(feature = "perf_timeline")]
+    pub mod timeline;
+
     use alloc::boxed::Box;
     use alloc::string::{String, ToString};
     use awkernel_lib::cpu::NUM_MAX_CPU;
@@ -882,28 +895,49 @@ pub mod perf {
 
     static mut START_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
+    #[cfg(not(feature = "perf_report"))]
     static mut KERNEL_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut TASK_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut INTERRUPT_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_MAIN_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut IDLE_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut PERF_TIME: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
+    #[cfg(not(feature = "perf_report"))]
     static mut KERNEL_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut TASK_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut INTERRUPT_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_MAIN_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut IDLE_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut PERF_WCET: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
+    #[cfg(not(feature = "perf_report"))]
     static mut KERNEL_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut TASK_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut INTERRUPT_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut CONTEXT_SWITCH_MAIN_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut IDLE_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
+    #[cfg(not(feature = "perf_report"))]
     static mut PERF_COUNT: [u64; NUM_MAX_CPU] = [0; NUM_MAX_CPU];
 
     use alloc::{collections::BTreeMap, vec::Vec};
@@ -964,7 +998,7 @@ pub mod perf {
         // `MAX_LOGS` releases, with no signal that it happened. Bounded
         // instead by [`MAX_PUBSUB_ENTRIES_PER_ROLE`] (see
         // `record_publish_timestamp`/`record_subscribe_timestamp`), and reset
-        // in `trace::start()` so it stays scoped to one recording window.
+        // in `perf::timeline::start()` so it stays scoped to one recording window.
         timestamps: [BTreeMap<(u32, u32, u32), u64>; MAX_PUBSUB],
         /// Set once any slot has hit [`MAX_PUBSUB_ENTRIES_PER_ROLE`] and the
         /// resulting warning has been logged, so a long recording window
@@ -984,11 +1018,11 @@ pub mod perf {
     static PUBLISH: Mutex<Option<Box<PubSubTable>>> = Mutex::new(None);
     static SUBSCRIBE: Mutex<Option<Box<PubSubTable>>> = Mutex::new(None);
 
-    /// Clear recorded pubsub timestamps. Called from `trace::start()` so a
+    /// Clear recorded pubsub timestamps. Called from `perf::timeline::start()` so a
     /// new recording window starts with an empty table instead of carrying
     /// over data (possibly stale, possibly from a different workload) from
     /// whenever recording last ran.
-    #[cfg(feature = "period-index-propagation")]
+    #[cfg(all(feature = "period-index-propagation", feature = "perf_timeline"))]
     pub(crate) fn reset_pubsub_tables() {
         let mut node = MCSNode::new();
         *PUBLISH.lock(&mut node) = None;
@@ -1049,6 +1083,24 @@ pub mod perf {
         recorder[log_index].entry(dag_id).or_insert(deadline);
     }
 
+    /// True while the timeline (`perf_timeline`) records: its pub/sub table
+    /// (`TRACE_PUBSUB`) is filled only then.
+    #[inline(always)]
+    fn timeline_recording() -> bool {
+        #[cfg(feature = "perf_timeline")]
+        {
+            timeline::is_enabled()
+        }
+        #[cfg(not(feature = "perf_timeline"))]
+        {
+            false
+        }
+    }
+
+    /// Record the publish timestamp of node `node_id` of DAG `dag_id` for
+    /// period `period_index`: in the table of the trace while it records,
+    /// and with `perf_report` also in the report's table while its window is
+    /// open (the two are independent).
     pub fn record_publish_timestamp(
         period_index: usize,
         new_timestamp: u64,
@@ -1056,7 +1108,17 @@ pub mod perf {
         dag_id: u32,
         node_id: u32,
     ) {
-        if !super::trace::is_enabled() {
+        #[cfg(feature = "perf_report")]
+        report::record_pubsub(
+            report::PubSub::Publish,
+            period_index,
+            new_timestamp,
+            pub_id,
+            dag_id,
+            node_id,
+        );
+
+        if !timeline_recording() {
             return;
         }
         if (pub_id as usize) >= MAX_PUBSUB {
@@ -1090,6 +1152,10 @@ pub mod perf {
             .or_insert(new_timestamp);
     }
 
+    /// Record the subscribe timestamp of node `node_id` of DAG `dag_id` for
+    /// period `period_index`: in the table of the trace while it records,
+    /// and with `perf_report` also in the report's table while its window is
+    /// open (the two are independent).
     pub fn record_subscribe_timestamp(
         period_index: usize,
         new_timestamp: u64,
@@ -1097,7 +1163,17 @@ pub mod perf {
         dag_id: u32,
         node_id: u32,
     ) {
-        if !super::trace::is_enabled() {
+        #[cfg(feature = "perf_report")]
+        report::record_pubsub(
+            report::PubSub::Subscribe,
+            period_index,
+            new_timestamp,
+            sub_id,
+            dag_id,
+            node_id,
+        );
+
+        if !timeline_recording() {
             return;
         }
         if (sub_id as usize) >= MAX_PUBSUB {
@@ -1327,14 +1403,14 @@ pub mod perf {
 
     /// Dump recorded pubsub timestamps in the `TRACE_PUBSUB` line format
     /// consumed by `awkernel_script`'s pubsub-latency tooling. Called from
-    /// `trace::dump_to_console()`, alongside `TRACE_TASK`/`TRACE_DAG`, so a
+    /// `perf::timeline::dump_to_console()`, alongside `TRACE_TASK`/`TRACE_DAG`, so a
     /// single serial capture carries both exec-time and pubsub data for the
     /// same recording window.
     ///
     /// `TRACE_PUBSUB,<dag_id>,<node_id>,<period>,<publish_ns|->,<subscribe_ns|->`
     /// Timestamps are already absolute uptime nanoseconds (`Instant::now()`),
     /// so unlike `TRACE_EV` no calibration conversion is needed on the host.
-    #[cfg(feature = "period-index-propagation")]
+    #[cfg(all(feature = "period-index-propagation", feature = "perf_timeline"))]
     pub(crate) fn dump_pubsub_to_console() {
         use awkernel_lib::console;
 
@@ -1398,6 +1474,10 @@ pub mod perf {
         if start > 0 && start <= end {
             let diff = end - start;
 
+            #[cfg(feature = "perf_report")]
+            report::record_state(cpu_id, state as usize, diff);
+
+            #[cfg(not(feature = "perf_report"))]
             match state {
                 PerfState::Kernel => unsafe {
                     let t = read_volatile(&KERNEL_TIME[cpu_id]);
@@ -1454,13 +1534,19 @@ pub mod perf {
         let cnt = awkernel_lib::delay::cpu_counter();
 
         unsafe {
-            // Overhead of this.
-            let t = read_volatile(&PERF_TIME[cpu_id]);
-            write_volatile(&mut PERF_TIME[cpu_id], t + (cnt - end));
-            let c = read_volatile(&PERF_COUNT[cpu_id]);
-            write_volatile(&mut PERF_COUNT[cpu_id], c + 1);
-            let wcet = read_volatile(&PERF_WCET[cpu_id]);
-            write_volatile(&mut PERF_WCET[cpu_id], wcet.max(cnt - end));
+            #[cfg(not(feature = "perf_report"))]
+            {
+                // Overhead of this.
+                let t = read_volatile(&PERF_TIME[cpu_id]);
+                write_volatile(&mut PERF_TIME[cpu_id], t + (cnt - end));
+                let c = read_volatile(&PERF_COUNT[cpu_id]);
+                write_volatile(&mut PERF_COUNT[cpu_id], c + 1);
+                let wcet = read_volatile(&PERF_WCET[cpu_id]);
+                write_volatile(&mut PERF_WCET[cpu_id], wcet.max(cnt - end));
+            }
+
+            #[cfg(feature = "perf_report")]
+            report::record_state(cpu_id, report::STATE_PERF, cnt - end);
 
             // State transition.
             write_volatile(&mut START_TIME[cpu_id], cnt);
@@ -1517,117 +1603,229 @@ pub mod perf {
         update_time_and_state(PerfState::Idle);
     }
 
+    #[cfg(feature = "perf_report")]
+    #[inline(always)]
+    fn report_avg(cpu_id: usize, state: usize) -> Option<f64> {
+        let (count, total, _) = report::state_stat(cpu_id, state);
+        (count != 0).then_some((total as f64) / (count as f64))
+    }
+
     #[inline(always)]
     pub fn get_kernel_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&KERNEL_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Kernel as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&KERNEL_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_task_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&TASK_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Task as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&TASK_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_interrupt_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&INTERRUPT_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Interrupt as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&INTERRUPT_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_context_switch_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitch as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_context_switch_main_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitchMain as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_MAIN_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_idle_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&IDLE_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Idle as usize).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&IDLE_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_perf_time(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&PERF_TIME[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, report::STATE_PERF).1;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&PERF_TIME[cpu_id])
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_kernel_time(cpu_id: usize) -> Option<f64> {
-        let total = get_kernel_time(cpu_id);
-        let count = unsafe { read_volatile(&KERNEL_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Kernel as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_kernel_time(cpu_id);
+            let count = unsafe { read_volatile(&KERNEL_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_task_time(cpu_id: usize) -> Option<f64> {
-        let total = get_task_time(cpu_id);
-        let count = unsafe { read_volatile(&TASK_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Task as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_task_time(cpu_id);
+            let count = unsafe { read_volatile(&TASK_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_interrupt_time(cpu_id: usize) -> Option<f64> {
-        let total = get_interrupt_time(cpu_id);
-        let count = unsafe { read_volatile(&INTERRUPT_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Interrupt as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_interrupt_time(cpu_id);
+            let count = unsafe { read_volatile(&INTERRUPT_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_context_switch_time(cpu_id: usize) -> Option<f64> {
-        let total = get_context_switch_time(cpu_id);
-        let count = unsafe { read_volatile(&CONTEXT_SWITCH_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::ContextSwitch as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_context_switch_time(cpu_id);
+            let count = unsafe { read_volatile(&CONTEXT_SWITCH_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_context_switch_main_time(cpu_id: usize) -> Option<f64> {
-        let total = get_context_switch_main_time(cpu_id);
-        let count = unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::ContextSwitchMain as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_context_switch_main_time(cpu_id);
+            let count = unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_idle_time(cpu_id: usize) -> Option<f64> {
-        let total = get_idle_time(cpu_id);
-        let count = unsafe { read_volatile(&IDLE_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, PerfState::Idle as usize);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_idle_time(cpu_id);
+            let count = unsafe { read_volatile(&IDLE_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_ave_perf_time(cpu_id: usize) -> Option<f64> {
-        let total = get_perf_time(cpu_id);
-        let count = unsafe { read_volatile(&PERF_COUNT[cpu_id]) };
-        (count != 0).then_some((total as f64) / (count as f64))
+        #[cfg(feature = "perf_report")]
+        return report_avg(cpu_id, report::STATE_PERF);
+        #[cfg(not(feature = "perf_report"))]
+        {
+            let total = get_perf_time(cpu_id);
+            let count = unsafe { read_volatile(&PERF_COUNT[cpu_id]) };
+            (count != 0).then_some((total as f64) / (count as f64))
+        }
     }
 
     #[inline(always)]
     pub fn get_kernel_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&KERNEL_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Kernel as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&KERNEL_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_task_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&TASK_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Task as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&TASK_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_idle_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&IDLE_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Idle as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&IDLE_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_interrupt_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&INTERRUPT_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::Interrupt as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&INTERRUPT_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_context_switch_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitch as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_context_switch_main_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&CONTEXT_SWITCH_MAIN_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, PerfState::ContextSwitchMain as usize).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&CONTEXT_SWITCH_MAIN_WCET[cpu_id])
+        }
     }
     #[inline(always)]
     pub fn get_perf_wcet(cpu_id: usize) -> u64 {
-        unsafe { read_volatile(&PERF_WCET[cpu_id]) }
+        #[cfg(feature = "perf_report")]
+        return report::state_stat(cpu_id, report::STATE_PERF).2;
+        #[cfg(not(feature = "perf_report"))]
+        unsafe {
+            read_volatile(&PERF_WCET[cpu_id])
+        }
     }
 }
 
@@ -1657,6 +1855,22 @@ fn apply_task_freq(cpu_id: usize, freq: Option<u64>) {
             }
         }
     }
+}
+
+/// The period of the DAG job that `task` processes, for the timeline's
+/// events (`perf_timeline`). The task information is locked only while the
+/// timeline records, so that a build without a recording timeline does not
+/// pay for it on every poll. `None` for a non-DAG task.
+#[cfg(feature = "perf_timeline")]
+#[inline(always)]
+pub(crate) fn timeline_period_index(task: &Task) -> Option<u32> {
+    if !perf::timeline::is_enabled() {
+        return None;
+    }
+    let mut node = MCSNode::new();
+    let info = task.info.lock(&mut node);
+    info.get_dag_info()
+        .map(|d| d.period_index.load(Ordering::Acquire))
 }
 
 pub fn run_main() {
@@ -1761,11 +1975,11 @@ pub fn run_main() {
                 // `get_next_task()` has already stored the task ID.
                 debug_assert_eq!(RUNNING[cpu_id].load(Ordering::Relaxed), task.id);
 
-                #[cfg(feature = "perf")]
+                #[cfg(feature = "perf_timeline")]
                 let task_id = task.id;
 
                 // The period this task is about to process, read once here
-                // (not inside `trace::record`, which must stay lock-free)
+                // (not inside `perf::timeline::record`, which must stay lock-free)
                 // for the START trace event. `None` for non-DAG tasks.
                 //
                 // This is a snapshot, not ground truth for what the poll
@@ -1789,19 +2003,37 @@ pub fn run_main() {
                 // returns, contradicts them -- two swapped-looking slices
                 // for what was really one continuous span. See the END
                 // record below for the fix. This start label can still be
-                // one period behind; `trace::record` overwrites it with the
+                // one period behind; `perf::timeline::record` overwrites it with the
                 // END's label when the slice closes (2026-11-03), so both
                 // events of a slice end up with the same, correct period.
-                #[cfg(feature = "perf")]
-                let period_index_at_start: Option<u32> = {
-                    let mut node = MCSNode::new();
-                    let info = task.info.lock(&mut node);
-                    info.get_dag_info()
-                        .map(|d| d.period_index.load(Ordering::Acquire))
-                };
+                #[cfg(feature = "perf_timeline")]
+                let period_index_at_start = timeline_period_index(&task);
 
-                // Invoke a task.
-                catch_unwind(|| {
+                // Set up the perf state, the trace START event, `POLLING`
+                // and the CPU time of this poll while interrupts are still
+                // disabled, so that an interrupt or a preemption cannot see
+                // them half set, and the kernel's bookkeeping is not counted
+                // as the task's (the interrupt-range fix of the JSA
+                // evaluation, eval/jsa-main).
+                #[cfg(feature = "perf")]
+                perf::start_task();
+
+                #[cfg(feature = "perf_timeline")]
+                perf::timeline::record(task_id, perf::timeline::KIND_START, period_index_at_start);
+
+                #[cfg(feature = "perf_report")]
+                task.dispatch_stamps.on_dispatch();
+
+                // Set strictly inside the trace S/E bracket so the
+                // preemption path never records a pause without a
+                // matching recorded start (see `POLLING`).
+                POLLING[cpu_id].store(task.id, Ordering::Relaxed);
+
+                #[cfg(feature = "cpu_time_work")]
+                cpu_time::slice_start(task.exec_ns.load(Ordering::Relaxed));
+
+                // Invoke a task. Only the poll runs with interrupts enabled.
+                let result = catch_unwind(|| {
                     #[cfg(all(
                         any(target_arch = "aarch64", target_arch = "x86_64"),
                         not(feature = "std")
@@ -1810,70 +2042,50 @@ pub fn run_main() {
                         awkernel_lib::interrupt::enable();
                     }
 
-                    #[cfg(feature = "perf")]
-                    perf::start_task();
+                    guard.poll_unpin(&mut ctx)
+                });
 
-                    #[cfg(feature = "perf")]
-                    trace::record(task_id, trace::KIND_START, period_index_at_start);
+                #[cfg(all(
+                    any(target_arch = "aarch64", target_arch = "x86_64"),
+                    not(feature = "std")
+                ))]
+                {
+                    awkernel_lib::interrupt::disable();
+                }
 
-                    // Set strictly inside the trace S/E bracket so the
-                    // preemption path never records a pause without a
-                    // matching recorded start (see `POLLING`).
-                    POLLING[awkernel_lib::cpu::cpu_id()].store(task.id, Ordering::Relaxed);
+                #[cfg(feature = "cpu_time_work")]
+                task.exec_ns.store(cpu_time::slice_end(), Ordering::Relaxed);
 
-                    #[cfg(feature = "cpu_time_work")]
-                    cpu_time::slice_start(task.exec_ns.load(Ordering::Relaxed));
+                // The poll may resume on a different CPU than it started
+                // on; clear the flag where it actually ends.
+                POLLING[awkernel_lib::cpu::cpu_id()].store(0, Ordering::Relaxed);
 
-                    #[allow(clippy::let_and_return)]
-                    let result = guard.poll_unpin(&mut ctx);
+                // Re-read fresh here, rather than reusing
+                // `period_index_at_start`: by the time `poll_unpin` has
+                // returned, any `DagInfo::period_index` store the
+                // reactor body itself made during this exact poll (see
+                // this function's own doc above) has already happened,
+                // so this reflects the period this slice's real work
+                // actually belongs to -- matching the same pattern
+                // `task::perf`'s own `record_publish_timestamp`/
+                // `record_subscribe_timestamp` already use (a
+                // `period_index` threaded directly from the reactor's
+                // own local variable at the point it's known, never
+                // read back from this shared cell later) and matching
+                // what `task::preempt::yield_preempted_and_wake_task`
+                // already does for its own pause/resume pair. A non-DAG
+                // task has no `DagInfo` either way, so this is `None`
+                // for it same as `period_index_at_start`.
+                #[cfg(feature = "perf_timeline")]
+                let period_index_at_end = timeline_period_index(&task);
 
-                    #[cfg(feature = "cpu_time_work")]
-                    task.exec_ns.store(cpu_time::slice_end(), Ordering::Relaxed);
+                #[cfg(feature = "perf_timeline")]
+                perf::timeline::record(task_id, perf::timeline::KIND_END, period_index_at_end);
 
-                    // The poll may resume on a different CPU than it started
-                    // on; clear the flag where it actually ends.
-                    POLLING[awkernel_lib::cpu::cpu_id()].store(0, Ordering::Relaxed);
+                #[cfg(feature = "perf")]
+                perf::start_kernel();
 
-                    // Re-read fresh here, rather than reusing
-                    // `period_index_at_start`: by the time `poll_unpin` has
-                    // returned, any `DagInfo::period_index` store the
-                    // reactor body itself made during this exact poll (see
-                    // this function's own doc above) has already happened,
-                    // so this reflects the period this slice's real work
-                    // actually belongs to -- matching the same pattern
-                    // `task::perf`'s own `record_publish_timestamp`/
-                    // `record_subscribe_timestamp` already use (a
-                    // `period_index` threaded directly from the reactor's
-                    // own local variable at the point it's known, never
-                    // read back from this shared cell later) and matching
-                    // what `task::preempt::yield_preempted_and_wake_task`
-                    // already does for its own pause/resume pair. A non-DAG
-                    // task has no `DagInfo` either way, so this is `None`
-                    // for it same as `period_index_at_start`.
-                    #[cfg(feature = "perf")]
-                    let period_index_at_end: Option<u32> = {
-                        let mut node = MCSNode::new();
-                        let info = task.info.lock(&mut node);
-                        info.get_dag_info()
-                            .map(|d| d.period_index.load(Ordering::Acquire))
-                    };
-
-                    #[cfg(feature = "perf")]
-                    trace::record(task_id, trace::KIND_END, period_index_at_end);
-
-                    #[cfg(feature = "perf")]
-                    perf::start_kernel();
-
-                    #[cfg(all(
-                        any(target_arch = "aarch64", target_arch = "x86_64"),
-                        not(feature = "std")
-                    ))]
-                    {
-                        awkernel_lib::interrupt::disable();
-                    }
-
-                    result
-                })
+                result
             };
 
             let cpu_id = awkernel_lib::cpu::cpu_id();
@@ -2016,8 +2228,8 @@ pub fn get_tasks_running() -> Vec<RunningTask> {
 
 /// Whether `task_id` is running on any CPU. Unlike [`get_tasks_running`],
 /// it allocates nothing, so it is safe in interrupt context. Only the
-/// DAG-Fluid slot record (`perf`) uses it.
-#[cfg(feature = "perf")]
+/// DAG-Fluid slot record (`perf_timeline`) uses it.
+#[cfg(feature = "perf_timeline")]
 pub(crate) fn is_task_running(task_id: u32) -> bool {
     let num_cpus = awkernel_lib::cpu::num_cpu();
     RUNNING

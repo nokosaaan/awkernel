@@ -47,6 +47,7 @@ pub mod dp_switch;
 pub mod slot_measure;
 pub mod switch_table;
 
+use super::perf_wake;
 use super::{
     get_priority, peek_preemption_pending, push_preemption_pending, ConditionalNext, Scheduler,
     SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
@@ -327,10 +328,10 @@ pub(crate) fn task_overrun(task: &Task) -> bool {
 /// `slot` that could not be taken, given whether it is in the ready nodes,
 /// and its task id (0 if unknown).
 ///
-/// Only for the trace (`perf`): the dispatch itself never needs it. It is
+/// Only for the trace (`perf_timeline`): the dispatch itself never needs it. It is
 /// called on the switch path, in interrupt context, so it must not
 /// allocate; it reads `RUNNING` directly instead of `get_tasks_running()`.
-#[cfg(feature = "perf")]
+#[cfg(feature = "perf_timeline")]
 fn classify_slot(dag_id: u32, slot: NodeSlot, in_ready: bool) -> (u8, u32) {
     use slot_measure::{
         SLOT_BEHIND, SLOT_DONE, SLOT_NOT_WOKEN, SLOT_READY, SLOT_RUNNING_ELSEWHERE,
@@ -493,13 +494,14 @@ pub struct DpWrapScheduler {
 
 impl Scheduler for DpWrapScheduler {
     fn wake_task(&self, task: Arc<Task>) {
-        let (wake_time, absolute_deadline, node_priority, dag_id, node_id) = {
+        let (wake_time, absolute_deadline, node_priority, dag_id, node_id, released) = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let dag_info = info.get_dag_info();
             match info.scheduler_type {
                 SchedulerType::DpWrap(dag_id) => {
                     let wake_time = awkernel_lib::delay::uptime();
+                    perf_wake::begin();
                     let (absolute_deadline, node_priority) = if let Some(ref dag_info) = dag_info {
                         (
                             calculate_and_update_dag_deadline(dag_info, wake_time, info.state),
@@ -512,13 +514,21 @@ impl Scheduler for DpWrapScheduler {
                         // panicking on a should-never-happen case.
                         (wake_time, 0)
                     };
+                    let released = perf_wake::take();
 
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
                     info.update_absolute_deadline(absolute_deadline);
 
                     let node_id = dag_info.as_ref().map(|dag_info| dag_info.node_id);
-                    (wake_time, absolute_deadline, node_priority, dag_id, node_id)
+                    (
+                        wake_time,
+                        absolute_deadline,
+                        node_priority,
+                        dag_id,
+                        node_id,
+                        released,
+                    )
                 }
                 _ => unreachable!(),
             }
@@ -532,6 +542,9 @@ impl Scheduler for DpWrapScheduler {
         let mut node = MCSNode::new();
         let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
         if let (true, Some(node_id)) = (NODE_SLOTS, node_id) {
+            // Per-node slots: the node enters the ready set here, and the
+            // CPU holding its slot switches to it (no `invoke_preemption`).
+            perf_wake::enqueue(&task, released);
             let task_id = task.id;
             {
                 let mut node_inner = MCSNode::new();
@@ -589,7 +602,9 @@ impl Scheduler for DpWrapScheduler {
             }
             return;
         }
-        if !self.invoke_preemption(task.clone(), dag_id) {
+        if !perf_wake::enqueue_and_decide(&task, released, || {
+            self.invoke_preemption(task.clone(), dag_id)
+        }) {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let internal_data = data.get_or_insert_with(DpWrapData::new);
@@ -627,10 +642,10 @@ impl Scheduler for DpWrapScheduler {
 
         let node_task = match (NODE_SLOTS, dag_id, slot) {
             (true, Some(dag_id), Some(slot)) => {
-                #[cfg(feature = "perf")]
+                #[cfg(feature = "perf_timeline")]
                 let in_ready = data.ready_nodes.contains_key(&(dag_id, slot.node_id));
                 let task = data.take_node(dag_id, slot);
-                #[cfg(feature = "perf")]
+                #[cfg(feature = "perf_timeline")]
                 {
                     let (state, task_id) = match &task {
                         Some(task) => (slot_measure::SLOT_READY, task.id),

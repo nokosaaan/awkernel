@@ -34,6 +34,7 @@
 //!   candidate cpu, not a new class of expense.
 //! - Never panics.
 
+use super::perf_wake;
 use super::{
     get_priority, peek_preemption_pending, push_preemption_pending, ClusteredTask, ConditionalNext,
     Scheduler, SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
@@ -97,13 +98,14 @@ pub struct PassiveVpScheduler {
 
 impl Scheduler for PassiveVpScheduler {
     fn wake_task(&self, task: Arc<Task>) {
-        let (wake_time, absolute_deadline, node_priority, cpu_set) = {
+        let (wake_time, absolute_deadline, node_priority, cpu_set, released) = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let dag_info = info.get_dag_info();
             match info.scheduler_type {
                 SchedulerType::PassiveVp(cpu_set) => {
                     let wake_time = awkernel_lib::delay::uptime();
+                    perf_wake::begin();
                     let (absolute_deadline, node_priority) = if let Some(ref dag_info) = dag_info {
                         (
                             calculate_and_update_dag_deadline(dag_info, wake_time, info.state),
@@ -112,12 +114,19 @@ impl Scheduler for PassiveVpScheduler {
                     } else {
                         (wake_time, 0)
                     };
+                    let released = perf_wake::take();
 
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
                     info.update_absolute_deadline(absolute_deadline);
 
-                    (wake_time, absolute_deadline, node_priority, cpu_set)
+                    (
+                        wake_time,
+                        absolute_deadline,
+                        node_priority,
+                        cpu_set,
+                        released,
+                    )
                 }
                 _ => unreachable!(),
             }
@@ -129,7 +138,8 @@ impl Scheduler for PassiveVpScheduler {
 
         let mut node = MCSNode::new();
         let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-        if !self.invoke_preemption(task.clone()) {
+        if !perf_wake::enqueue_and_decide(&task, released, || self.invoke_preemption(task.clone()))
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let queue = data.get_or_insert_with(|| PassiveVpQueue::new(num_cpu()));

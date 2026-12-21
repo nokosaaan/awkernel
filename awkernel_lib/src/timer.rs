@@ -229,7 +229,7 @@ static FIRING: [AtomicBool; NUM_MAX_CPU] = array![_ => AtomicBool::new(false); N
 static REFIRE: [AtomicBool; NUM_MAX_CPU] = array![_ => AtomicBool::new(false); NUM_MAX_CPU];
 
 /// Per CPU: how many times the timer IRQ handler ran ([`handle_timer_fire`]).
-/// Read by the trace (`awkernel_async_lib::task::trace`) to report the
+/// Read by the trace (`awkernel_async_lib::task::perf::timeline`) to report the
 /// timer interrupts during a trace window; only ever counts up.
 static IRQ_COUNT: [AtomicUsize; NUM_MAX_CPU] = array![_ => AtomicUsize::new(0); NUM_MAX_CPU];
 

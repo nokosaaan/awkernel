@@ -5,76 +5,24 @@ pub use crate::arch::config::*;
 #[allow(dead_code)]
 pub const BACKUP_HEAP_SIZE: usize = 64 * 1024 * 1024;
 
-/// Auto-trace: record a task execution trace automatically after boot and
-/// dump it to the serial console in the `TRACE_*` format.
+/// Auto-reboot for a real machine without shell input: the perf report
+/// window (`perf_report`) reboots it right after printing the report, and
+/// `spawn_auto_reboot` reboots it `AUTO_REBOOT_SECS` after boot otherwise.
 ///
-/// Intended for real hardware where no shell input is available; capture the
-/// serial output on the host (e.g. `minicom -D /dev/ttyUSB0 -C trace.log`)
-/// and plot it with `awkernel_script/trace_view/plot_trace.py`.
+/// The one-shot PXE boot (`efibootmgr --bootnext`, or Windows `bcdedit /set
+/// {fwbootmgr} bootsequence`) is consumed by the next boot, so a reboot
+/// brings the machine back to its regular OS, reachable over ssh again for
+/// the next trial (see `scripts/real_machine_trial.py`), with no Wake-on-LAN
+/// or power button needed.
 ///
-/// Set `AUTO_TRACE_ENABLED` to `false` to use only the shell commands
-/// (`(trace_start)` / `(trace_stop)` / `(trace)`) instead.
-#[allow(dead_code)]
-pub const AUTO_TRACE_ENABLED: bool = true;
-
-/// Seconds to wait after boot before starting the auto-trace.
-///
-/// Keep this shorter than the userland app's startup (test DAG apps wait
-/// ~1 s and finish `finish_create_dags` at ~5 s after boot) so the trace
-/// window covers the DAG from its very first release.
-#[allow(dead_code)]
-pub const AUTO_TRACE_START_DELAY_SECS: u64 = 2;
-
-/// Length of the auto-trace recording in seconds.
-#[allow(dead_code)]
-pub const AUTO_TRACE_DURATION_SECS: u64 = 10;
-
-/// Auto-reboot: reboot the machine (see
-/// `awkernel_lib::arch::x86_64::power::reboot`) a fixed time after boot,
-/// with no shell/network trigger needed.
-///
-/// Intended for the same no-shell-input real hardware as auto-trace, but
-/// for a different problem: this crate's own one-shot PXE boot (Windows
-/// `bcdedit /set {fwbootmgr} bootsequence`, or Linux `efibootmgr
-/// --bootnext`) is consumed by the *next* boot regardless of which OS that
-/// boot loads, so once the real machine finishes whatever this trial
-/// needed (auto-trace's dump, DAG admission, etc.) there is nothing further
-/// for it to do -- but it has no way to know that and would otherwise just
-/// idle indefinitely. Rebooting here means that consumed one-shot entry
-/// falls through to the normal boot order and the machine comes back up in
-/// its regular OS on its own, reachable again over ssh with no external
-/// power intervention (WoL, physical power button, etc.) needed -- an
-/// external orchestrator (see `scripts/real_machine_trial.py`) can just
-/// keep polling ssh. (An earlier revision used `power::shutdown` instead,
-/// for a cleaner "done" signal at the cost of needing Wake-on-LAN to start
-/// the next trial; switch back to that if the always-on-between-trials
-/// power/heat cost of rebooting ever matters more than that simplicity.)
-///
-/// Set `AUTO_REBOOT_ENABLED` to `false` to disable (e.g. interactive
-/// QEMU/shell-input development, where an unattended reboot would just get
-/// in the way).
+/// Set it to `false` for interactive QEMU/shell development, where an
+/// unattended reboot would get in the way.
 #[allow(dead_code)]
 pub const AUTO_REBOOT_ENABLED: bool = true;
 
-/// Upper-bound safety net, in seconds after boot, for auto-reboot.
-///
-/// `main.rs`'s `spawn_auto_reboot` no longer just sleeps this long and
-/// reboots: it polls `AUTO_TRACE_DONE` (set once `trace::dump_to_console()`
-/// actually returns) and reboots as soon as that's true, so a quick trace
-/// doesn't sit idle for the rest of this window and a slow one doesn't get
-/// cut off mid-dump. This constant only matters as the fallback cap for
-/// when that signal never arrives -- auto-trace disabled, its feature
-/// (`perf`) not compiled in, or its task panicking -- so the machine still
-/// reboots eventually instead of idling forever.
-///
-/// Previously (before the poll-based wait existed) this *was* the sole
-/// trigger, sleeping unconditionally: a 60s value only left ~28s of margin
-/// after `AUTO_TRACE_START_DELAY_SECS + AUTO_TRACE_DURATION_SECS` (32s),
-/// and a real-machine trial with a large enough DAG batch (more
-/// tasks/events -> a bigger dump, sent out over a 115200-baud serial line
-/// with no size cap) got its trace cut off mid-write when the fixed timer
-/// fired before the dump finished. Kept generous here anyway since it's
-/// now just a safety net, not the thing every trial waits out.
+/// Seconds after boot at which `spawn_auto_reboot` reboots the machine: the
+/// safety net for a build without the perf report, or a window that never
+/// ends. The perf report itself reboots right after printing.
 #[allow(dead_code)]
 pub const AUTO_REBOOT_SECS: u64 = 50000;
 
@@ -93,4 +41,49 @@ pub unsafe fn init() {
         awkernel_lib::config::set_stack_size(STACK_SIZE);
         awkernel_lib::config::set_stack_start(STACK_START);
     }
+}
+
+/// Seconds after boot at which the perf report starts recording
+/// (`perf_report`; see `awkernel_async_lib::task::perf::report`). Set at build
+/// time with `AWKERNEL_PERF_DELAY_SECS=<n>`. The same default as the JSA
+/// evaluation (eval/jsa-main).
+#[allow(dead_code)]
+pub const PERF_REPORT_DELAY_SECS: u64 = env_u64_or(option_env!("AWKERNEL_PERF_DELAY_SECS"), 3);
+
+/// Length of the perf report's recording window in seconds. After it, the
+/// primary CPU prints the report (with `perf_timeline`, the timeline too),
+/// and reboots if `AUTO_REBOOT_ENABLED` (`perf_report`). Set at build time
+/// with `AWKERNEL_PERF_SECS=<n>`. With `perf_timeline`, a long window can
+/// fill the timeline's per-CPU buffers (`TRACE_DROPPED`) and takes long to
+/// print over the serial line.
+#[allow(dead_code)]
+pub const PERF_REPORT_SECS: u64 = env_u64_or(option_env!("AWKERNEL_PERF_SECS"), 30);
+
+/// Build-time override for a numeric setting: `value` parsed as a decimal
+/// `u64`, or `default` if it is unset. A malformed value fails the build.
+#[allow(dead_code)]
+const fn env_u64_or(value: Option<&str>, default: u64) -> u64 {
+    let Some(value) = value else {
+        return default;
+    };
+    let bytes = value.as_bytes();
+    assert!(!bytes.is_empty(), "empty numeric build-time setting");
+    let mut result: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let digit = bytes[i];
+        assert!(
+            digit.is_ascii_digit(),
+            "non-decimal numeric build-time setting"
+        );
+        result = match result.checked_mul(10) {
+            Some(v) => match v.checked_add((digit - b'0') as u64) {
+                Some(v) => v,
+                None => panic!("numeric build-time setting overflows u64"),
+            },
+            None => panic!("numeric build-time setting overflows u64"),
+        };
+        i += 1;
+    }
+    result
 }

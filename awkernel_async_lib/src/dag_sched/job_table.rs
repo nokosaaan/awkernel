@@ -373,19 +373,21 @@ pub fn notify_job_release(ring: Option<&JobRing>, dag_id: u32, release: Instant)
         return;
     };
     match ring.publish_release(release) {
-        #[cfg(feature = "perf")]
+        #[cfg(feature = "perf_timeline")]
         Ok(job) => {
             let ns = |t: Instant| u64::try_from(t.uptime().as_nanos()).unwrap_or(u64::MAX);
-            crate::task::trace::record_dag_event(crate::task::trace::DagJobEvent {
-                kind: crate::task::trace::DAG_EV_RELEASE,
-                dag_id,
-                node_id: 0,
-                job,
-                at_ns: ns(release),
-                observed_ns: ns(Instant::now()),
-            });
+            crate::task::perf::timeline::record_dag_event(
+                crate::task::perf::timeline::DagJobEvent {
+                    kind: crate::task::perf::timeline::DAG_EV_RELEASE,
+                    dag_id,
+                    node_id: 0,
+                    job,
+                    at_ns: ns(release),
+                    observed_ns: ns(Instant::now()),
+                },
+            );
         }
-        #[cfg(not(feature = "perf"))]
+        #[cfg(not(feature = "perf_timeline"))]
         Ok(_) => {}
         Err(e) => {
             log::warn!("job_table: DAG#{dag_id} failed to record release at {release:?}: {e:?}");

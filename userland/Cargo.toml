@@ -126,6 +126,12 @@ heap-wf-alloc = ["awkernel/heap-wf-alloc"]
 spinlock = ["awkernel/spinlock"]
 linux = ["awkernel/linux"]
 period-index-propagation = ["awkernel/period-index-propagation"]
+# The perf report of the JSA evaluation (`PERF_*` lines, see kernel/Cargo.toml),
+# e.g. `make x86_64 RELEASE=1 EXTRA_FEATURES="--features perf_report,rd_gen_vfed"`.
+perf_report = ["perf", "awkernel/perf_report", "rd_gen_to_dags?/perf_report"]
+# The perf report plus the execution timeline and the DAG-Fluid measurements
+# (`TRACE_*`), and the shell's trace commands.
+perf_timeline = ["perf_report", "awkernel/perf_timeline", "awkernel_services/perf_timeline"]
 # Real-machine evaluation knobs (see kernel/Cargo.toml for each one's doc);
 # scripts/real_machine_trial.py passes smt_disable and fix_freq by default.
 smt_disable = ["awkernel/smt_disable"]

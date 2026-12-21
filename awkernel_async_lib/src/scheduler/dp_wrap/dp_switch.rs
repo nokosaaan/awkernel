@@ -202,7 +202,7 @@ pub fn kick_cpu(cpu_id: usize) {
 /// Four timestamps for every applied switch point (方式B, Step 5): the
 /// scheduled time, the handler entry, the successor being decided, and the
 /// successor's first execution slice starting. Recorded only while the
-/// trace (`task::trace`) is recording, and dumped with it as `TRACE_DPSW`
+/// trace (`task::perf::timeline`) is recording, and dumped with it as `TRACE_DPSW`
 /// lines.
 ///
 /// Each CPU keeps one in-progress record. The `DpSwitch` handler opens it
@@ -213,12 +213,16 @@ pub fn kick_cpu(cpu_id: usize) {
 pub(crate) mod measure {
     pub(crate) use imp::*;
 
-    #[cfg(feature = "perf")]
+    #[cfg(feature = "perf_timeline")]
     mod imp {
-        use crate::task::trace::{self, DpSwitchEvent};
-        pub(crate) use crate::task::trace::{
-            DPSW_IDLE as IDLE, DPSW_NO_SUCCESSOR as NO_SUCCESSOR, DPSW_PREEMPT as PREEMPT,
-            DPSW_SAME as SAME, DPSW_STOP as STOP, DPSW_TO_NONE as TO_NONE,
+        use crate::task::perf::timeline::{self as trace, DpSwitchEvent};
+        pub(crate) use crate::task::perf::timeline::{
+            DPSW_IDLE as IDLE, DPSW_PREEMPT as PREEMPT, DPSW_SAME as SAME, DPSW_TO_NONE as TO_NONE,
+        };
+        // Used only by the preemption path (absent with `no_preempt`).
+        #[cfg_attr(feature = "no_preempt", allow(unused_imports))]
+        pub(crate) use crate::task::perf::timeline::{
+            DPSW_NO_SUCCESSOR as NO_SUCCESSOR, DPSW_STOP as STOP,
         };
         use array_macro::array;
         use awkernel_lib::{cpu::NUM_MAX_CPU, interrupt::InterruptGuard, time::Instant};
@@ -370,6 +374,7 @@ pub(crate) mod measure {
         }
 
         /// Change the open record's path (it stays open).
+        #[cfg_attr(feature = "no_preempt", allow(dead_code))]
         pub(crate) fn set_path(cpu_id: usize, path: u8) {
             if let Some(p) = PENDING.get(cpu_id) {
                 if p.open.load(Ordering::Relaxed) {
@@ -379,6 +384,7 @@ pub(crate) mod measure {
         }
 
         /// Close the open record with `path`, without a start time.
+        #[cfg_attr(feature = "no_preempt", allow(dead_code))]
         pub(crate) fn finish(cpu_id: usize, path: u8) {
             if let Some(p) = PENDING.get(cpu_id) {
                 if p.open.load(Ordering::Relaxed) {
@@ -389,7 +395,7 @@ pub(crate) mod measure {
         }
 
         /// Called when `task_id` starts an execution slice on `cpu_id`
-        /// (`task::trace::record`): closes the record if it is the decided
+        /// (`task::perf::timeline::record`): closes the record if it is the decided
         /// successor.
         pub(crate) fn note_task_start(cpu_id: usize, task_id: u32) {
             // The handler may open a new record on this CPU at any moment.
@@ -403,8 +409,8 @@ pub(crate) mod measure {
         }
     }
 
-    /// Without `perf` there is no trace to record into.
-    #[cfg(not(feature = "perf"))]
+    /// Without `perf_timeline` there is no timeline to record into.
+    #[cfg(not(feature = "perf_timeline"))]
     mod imp {
         use awkernel_lib::time::Instant;
 
@@ -507,7 +513,7 @@ mod preemption_side {
 
     /// With [`NODE_SLOTS`]: take `dag_id`'s slot node if it is ready and on
     /// the slot's job. Also returns whether the node was in the ready nodes,
-    /// read under the same lock, so the slot record (`perf`) does not take
+    /// read under the same lock, so the slot record (`perf_timeline`) does not take
     /// the scheduler's lock a second time.
     fn take_slot_node(dag_id: u32, slot: switch_table::NodeSlot) -> (Option<Arc<Task>>, bool) {
         let cpu_id = awkernel_lib::cpu::cpu_id();
@@ -617,7 +623,7 @@ mod preemption_side {
         let successor = match slot {
             Some(slot) => {
                 let (taken, _in_ready) = take_slot_node(dag_id, slot);
-                #[cfg(feature = "perf")]
+                #[cfg(feature = "perf_timeline")]
                 {
                     let (state, task_id) = match &taken {
                         Some(task) => (super::super::slot_measure::SLOT_READY, task.id),

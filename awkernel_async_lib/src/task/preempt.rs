@@ -59,7 +59,7 @@ pub unsafe fn yield_and_pool(next_ctx: PtrWorkerThreadContext) {
 fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorkerThreadContext) {
     let cpu_id = awkernel_lib::cpu::cpu_id();
 
-    // `trace::record` only brackets `poll_unpin` in `run_main`'s normal path
+    // `perf::timeline::record` only brackets `poll_unpin` in `run_main`'s normal path
     // (task.rs). A task resumed from a preempted state never re-enters that
     // closure directly, so without an explicit END/START pair here, the
     // recorded interval for a preempted task would span the entire pause
@@ -70,13 +70,8 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     // so both the pause (END) and resume (START) trace events below get the
     // same, correct period label (see `task.rs`'s run loop for the same
     // pattern on the non-preempted path).
-    #[cfg(feature = "perf")]
-    let period_index: Option<u32> = {
-        let mut node = MCSNode::new();
-        let info = current_task.info.lock(&mut node);
-        info.get_dag_info()
-            .map(|d| d.period_index.load(Ordering::Acquire))
-    };
+    #[cfg(feature = "perf_timeline")]
+    let period_index = super::timeline_period_index(&current_task);
 
     // An IPI can also land while `RUNNING` is still set but the task's poll
     // is not executing (the run loop's bookkeeping just before/after
@@ -86,6 +81,11 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     // the poll span; capture it on this stack so the resume side (same
     // frame, possibly another CPU) stays symmetric.
     let was_polling = super::POLLING[cpu_id].load(Ordering::Relaxed) == task_id;
+
+    // `current_task` is moved into `PREEMPTED_TASKS` below; keep a reference
+    // for the dispatch stamp of the resume.
+    #[cfg(feature = "perf_report")]
+    let resumed_task = current_task.clone();
 
     let mut current_ctx = thread::take_current_context();
 
@@ -120,12 +120,19 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
     if was_polling {
         super::POLLING[cpu_id].store(0, Ordering::Relaxed);
 
-        #[cfg(feature = "perf")]
-        super::trace::record(task_id, super::trace::KIND_END, period_index);
+        #[cfg(feature = "perf_timeline")]
+        super::perf::timeline::record(task_id, super::perf::timeline::KIND_END, period_index);
     }
 
     let current_cpu_ctx = current_ctx.get_cpu_context_mut();
     let next_cpu_ctx = next_thread.get_cpu_context();
+
+    // [start] context_switch: immediately before `context_switch()`, so that
+    // an early return of `do_preemption()` (no running task, the pending
+    // task re-queued, ...) never leaves the CPU in `ContextSwitch` (the fix
+    // of the JSA evaluation, eval/jsa-main).
+    #[cfg(feature = "perf")]
+    super::perf::start_context_switch();
 
     unsafe {
         // Save the current context.
@@ -143,11 +150,16 @@ fn yield_preempted_and_wake_task(current_task: Arc<Task>, next_thread: PtrWorker
             #[cfg(feature = "cpu_time_work")]
             super::cpu_time::slice_start(exec_ns);
 
+            #[cfg(feature = "perf_timeline")]
+            super::perf::timeline::record(task_id, super::perf::timeline::KIND_START, period_index);
+
             #[cfg(feature = "perf")]
-            {
-                super::trace::record(task_id, super::trace::KIND_START, period_index);
-                super::perf::start_task();
-            }
+            super::perf::start_task();
+
+            // The task resumes its own code: the end of its scheduling path
+            // if a preemption request took it from the pending tasks.
+            #[cfg(feature = "perf_report")]
+            resumed_task.dispatch_stamps.on_dispatch();
         } else {
             // The frame resumed here is the run loop's bookkeeping, not the
             // task's poll: account it as kernel time.
@@ -262,6 +274,12 @@ unsafe fn do_preemption() {
     // Therefore, we move the preemption-pending tasks to a temporary queue and re-wake from there.
     let mut moved_preemption_pending = move_preemption_pending(cpu_id).unwrap();
     next = moved_preemption_pending.pop().unwrap(); // Use latest highest priority task.
+
+    // The preemption request takes `next` from the pending tasks (route
+    // `preempt` of the scheduling path).
+    #[cfg(feature = "perf_report")]
+    next.dispatch_stamps
+        .on_dequeue(crate::task::perf::report::Route::Preempt);
 
     // Mark `next` as running before it becomes visible as the running task,
     // as `Scheduler::get_next()` does. `next` resumes either on its own
@@ -403,18 +421,9 @@ extern "C" fn thread_entry(arg: usize) -> ! {
 ///
 /// Do not call this function during mutex locking.
 pub unsafe fn preemption() {
-    // [start] context_switch
-    // NOTE(nokosaaan): Placed here rather than at the call site: calling into
-    // the perf module from there would create a circular dependency between
-    // crates. Placing it in architecture-specific interrupt-handling code was
-    // also considered, but that would skip this accounting on architectures
-    // other than the one handled there. This location runs for every
-    // architecture and is reached immediately after the call site, so it is
-    // judged appropriate for now; this may need to change if the surrounding
-    // structure changes in the future.
-    #[cfg(feature = "perf")]
-    super::perf::start_context_switch();
-
+    // `ContextSwitch` starts in `yield_preempted_and_wake_task`, immediately
+    // before `context_switch()`: starting it here counted the early returns
+    // of `do_preemption()`, which switch nothing, as context switches.
     let _int_guard = InterruptGuard::new();
 
     let _heap_guard = {

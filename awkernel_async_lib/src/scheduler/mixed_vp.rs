@@ -44,6 +44,7 @@
 //! terminated/panicked-skipping loop shared by every clustered scheduler in
 //! this codebase.
 
+use super::perf_wake;
 use super::{
     active_vp, get_priority, passive_vp, peek_preemption_pending, push_preemption_pending,
     ClusteredTask, ConditionalNext, Scheduler, SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX,
@@ -79,13 +80,22 @@ pub struct MixedVpScheduler {
 
 impl Scheduler for MixedVpScheduler {
     fn wake_task(&self, task: Arc<Task>) {
-        let (wake_time, absolute_deadline, node_priority, active_set, leading_cpu, cpu_set) = {
+        let (
+            wake_time,
+            absolute_deadline,
+            node_priority,
+            active_set,
+            leading_cpu,
+            cpu_set,
+            released,
+        ) = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let dag_info = info.get_dag_info();
             match info.scheduler_type {
                 SchedulerType::MixedVp(active_set, leading_cpu, passive_set) => {
                     let wake_time = awkernel_lib::delay::uptime();
+                    perf_wake::begin();
                     let (absolute_deadline, node_priority) = if let Some(ref dag_info) = dag_info {
                         if is_job_release_wake(dag_info, info.state) {
                             // Only this group's own cores replenish here —
@@ -101,6 +111,7 @@ impl Scheduler for MixedVpScheduler {
                     } else {
                         (wake_time, 0)
                     };
+                    let released = perf_wake::take();
 
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
@@ -114,6 +125,7 @@ impl Scheduler for MixedVpScheduler {
                         active_set,
                         leading_cpu,
                         cpu_set,
+                        released,
                     )
                 }
                 _ => unreachable!(),
@@ -135,7 +147,8 @@ impl Scheduler for MixedVpScheduler {
         let mut node = MCSNode::new();
         let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
 
-        if !self.invoke_preemption(task.clone()) {
+        if !perf_wake::enqueue_and_decide(&task, released, || self.invoke_preemption(task.clone()))
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let queue = data.get_or_insert_with(|| MixedVpQueue::new(num_cpu()));

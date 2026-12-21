@@ -1,7 +1,7 @@
 //! One record per per-node slot (the `dagfluid_node` feature, 方式B N7):
 //! which node and job the slot belonged to, the node's state when the CPU
 //! first looked at the slot, and when the node became ready and started
-//! running there. Recorded only while the trace (`task::trace`) is
+//! running there. Recorded only while the trace (`task::perf::timeline`) is
 //! recording, and dumped with it as `TRACE_SLOT` lines.
 //!
 //! Each CPU keeps one open record:
@@ -22,7 +22,7 @@
 
 pub(crate) use imp::*;
 
-// The `state` of a slot record (`task::trace::SlotEvent`).
+// The `state` of a slot record (`task::perf::timeline::SlotEvent`).
 /// The CPU never looked at the slot (no decision point during it).
 pub const SLOT_UNOBSERVED: u8 = 0;
 /// The node was ready for the slot's job and was dispatched.
@@ -40,12 +40,12 @@ pub const SLOT_RUNNING_ELSEWHERE: u8 = 6;
 /// A no-DAG slot (overrun nodes only).
 pub const SLOT_NO_DAG: u8 = 7;
 
-#[cfg(feature = "perf")]
+#[cfg(feature = "perf_timeline")]
 mod imp {
     use super::{SLOT_NO_DAG, SLOT_UNOBSERVED};
     use crate::{
         scheduler::dp_wrap::switch_table::NodeSlot,
-        task::trace::{self, SlotEvent},
+        task::perf::timeline::{self as trace, SlotEvent},
     };
     use array_macro::array;
     use awkernel_lib::{cpu::NUM_MAX_CPU, interrupt::InterruptGuard, time::Instant};
@@ -206,8 +206,8 @@ mod imp {
     }
 }
 
-/// Without `perf` there is no trace to record into.
-#[cfg(not(feature = "perf"))]
+/// Without `perf_timeline` there is no timeline to record into.
+#[cfg(not(feature = "perf_timeline"))]
 mod imp {
     use crate::scheduler::dp_wrap::switch_table::NodeSlot;
     use awkernel_lib::time::Instant;

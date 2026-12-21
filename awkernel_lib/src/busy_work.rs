@@ -65,7 +65,7 @@ static SHORT_RATES: [[AtomicU32; RATE_BUCKETS]; RATE_CPUS] =
     [const { [const { AtomicU32::new(0) }; RATE_BUCKETS] }; RATE_CPUS];
 
 /// Start (`true`, after clearing every count) or stop recording chunk rates.
-/// The trace (`awkernel_async_lib::task::trace`) starts and stops it with
+/// The trace (`awkernel_async_lib::task::perf::timeline`) starts and stops it with
 /// itself, so the record covers the same window.
 pub fn record_rates(on: bool) {
     if on {

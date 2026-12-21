@@ -1,4 +1,13 @@
-//! Per-CPU task execution trace recorder.
+//! Per-CPU task execution timeline recorder (`perf_timeline`), with the
+//! DAG-Fluid measurements (switches `TRACE_DPSW`, slots `TRACE_SLOT`, DAG job
+//! events `TRACE_REL`/`TRACE_NDONE`) and the busy-work and timer counters.
+//!
+//! With `perf_report`, [`super::report`] opens and closes it with its own
+//! window and prints it inside `PERF_BEGIN` .. `PERF_END` (see
+//! `kernel::main`). It can also be driven directly with [`start`], [`stop`]
+//! and [`dump_to_console`] (the shell's `(trace_start)`, `(trace_stop)` and
+//! `(trace)`). Without `perf_timeline`, none of its hooks is compiled, and
+//! the scheduling path is the one of the JSA evaluation.
 //!
 //! Unlike the `perf` module (which accumulates totals), this module records a
 //! timeline of events: which task started/ended on which CPU at which time.
@@ -397,7 +406,7 @@ pub fn start() {
     // Start this recording window with an empty pubsub table rather than
     // whatever accumulated the last time recording was on.
     #[cfg(feature = "period-index-propagation")]
-    super::perf::reset_pubsub_tables();
+    super::reset_pubsub_tables();
 
     // Buffers must be visible before any CPU starts recording.
     awkernel_lib::busy_work::record_rates(true);
@@ -479,7 +488,7 @@ pub fn dump_to_console() {
     // TRACE_TASK,<id>,<dag_id|->,<node_id|->,<cpu|cpu|...|->,<name>
     // dag/node identify the DAG membership, the cpu list is the task's
     // `cpu_set` (clustered tasks only).  `-` means "not applicable".
-    for t in super::get_tasks() {
+    for t in crate::task::get_tasks() {
         let dag_info = {
             let mut node = awkernel_lib::sync::mutex::MCSNode::new();
             let info = t.info.lock(&mut node);
@@ -531,7 +540,7 @@ pub fn dump_to_console() {
     // Pubsub latency for this same recording window; see
     // `perf::dump_pubsub_to_console` for the format and scoping rationale.
     #[cfg(feature = "period-index-propagation")]
-    super::perf::dump_pubsub_to_console();
+    super::dump_pubsub_to_console();
 
     for cpu_id in 0..awkernel_lib::cpu::num_cpu() {
         let evs = events(cpu_id);

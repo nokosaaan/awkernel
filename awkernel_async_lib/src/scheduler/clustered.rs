@@ -4,6 +4,7 @@
 //! Runnable tasks are kept in a single affinity-aware priority queue
 //! ([`AffinityBTreeQueue`]) per scheduler type.
 
+use super::perf_wake;
 use super::{ConditionalNext, Scheduler, SchedulerType, Task};
 use crate::{
     scheduler::{
@@ -60,15 +61,17 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
     // Queue operations can allocate and contend. Victim selection scans at
     // most the CPUs in the affinity set.
     fn wake_task(&self, task: Arc<Task>) {
-        let key = {
+        let (key, released) = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let wake_time = awkernel_lib::delay::uptime();
+            perf_wake::begin();
             let (absolute_deadline, ordering_time) = O::ready_priority(&info, wake_time);
+            let released = perf_wake::take();
             task.priority
                 .update_priority_info(self.priority, MAX_TASK_PRIORITY - ordering_time);
             info.update_absolute_deadline(absolute_deadline);
-            (ordering_time, O::tie_break(&info), wake_time)
+            ((ordering_time, O::tie_break(&info), wake_time), released)
         };
 
         // `Tasks::spawn` is the single point that validates and normalizes the
@@ -82,7 +85,8 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
 
         let mut node = MCSNode::new();
         let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-        if !self.invoke_preemption(task.clone()) {
+        if !perf_wake::enqueue_and_decide(&task, released, || self.invoke_preemption(task.clone()))
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let queue = data.get_or_insert_with(|| ReadyQueue::new(num_cpu()));

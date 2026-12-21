@@ -3,11 +3,11 @@
 
   wait for target reachable over SSH
   -> pick DAG(s) to stage and stage them (see "Two selection modes" below)
-  -> build awkernel with them embedded (RD_GEN_DAGS_DIR)
+  -> build awkernel with them embedded (RD_GEN_DAGS_DIR) and perf_timeline
   -> start minicom logging to <log-dir>/trace_<n>_<algorithm>.log
   -> set the target's next boot to PXE (bcdedit or efibootmgr, see
      --target-os) and reboot it
-  -> wait for the trace to finish (marker in the log, or a timeout)
+  -> wait for the measurement output to finish (PERF_END in the log, or a timeout)
   -> stop minicom, record the trial in <log-dir>/dag_selection.json
 
 Results stay out of the awkernel tree. --log-dir defaults to
@@ -448,11 +448,21 @@ ONE_SHOT_TIMER_FEATURE = "fully_one_shot_timer"
 # algorithms: the other policies have no DAG-Fluid pool.
 IDLE_POLL_FEATURE = "rd_gen_dagfluid_idle_poll"
 
+# Measurement: every trial is built with the perf report and the timeline
+# (`perf_timeline`, which implies `perf_report`). The primary CPU records
+# for AWKERNEL_PERF_SECS from AWKERNEL_PERF_DELAY_SECS after boot, then
+# prints PERF_BEGIN .. (TRACE_BEGIN .. TRACE_END) .. PERF_END and reboots
+# (see kernel/src/config.rs). Without it the kernel measures nothing.
+MEASURE_FEATURE = "perf_timeline"
+DEFAULT_PERF_DELAY_SECS = 2
+DEFAULT_PERF_SECS = 10
+
 
 def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_disable=True, fix_freq=True,
-              fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False, idle_poll=False):
+              fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False, idle_poll=False,
+              perf_delay_secs=DEFAULT_PERF_DELAY_SECS, perf_secs=DEFAULT_PERF_SECS):
     make_args = ["make", "x86_64", "RELEASE=1"]
-    features = []
+    features = [MEASURE_FEATURE]
     algo_feature = ALGO_FEATURES[algorithm]
     if algo_feature:
         features.append(algo_feature)
@@ -473,8 +483,14 @@ def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_dis
         features.append(IDLE_POLL_FEATURE)
     if features:
         make_args.append(f"EXTRA_FEATURES=--features {','.join(features)}")
-    env = {**os.environ, "RD_GEN_DAGS_DIR": str(staging_dir)}
-    env_desc = f"RD_GEN_DAGS_DIR={staging_dir}"
+    env = {
+        **os.environ,
+        "RD_GEN_DAGS_DIR": str(staging_dir),
+        "AWKERNEL_PERF_DELAY_SECS": str(perf_delay_secs),
+        "AWKERNEL_PERF_SECS": str(perf_secs),
+    }
+    env_desc = (f"RD_GEN_DAGS_DIR={staging_dir} AWKERNEL_PERF_DELAY_SECS={perf_delay_secs} "
+                f"AWKERNEL_PERF_SECS={perf_secs}")
     if fluid_pool_cpus is not None:
         env["RD_GEN_FLUID_POOL_CPUS"] = str(fluid_pool_cpus)
         env_desc += f" RD_GEN_FLUID_POOL_CPUS={fluid_pool_cpus}"
@@ -642,6 +658,7 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
     run_build(
         args.awkernel_dir, args.staging_dir, args.dry_run, algorithm, args.smt_disable, args.fix_freq,
         fluid_pool_cpus, args.exec_mode, args.one_shot_timer, args.idle_poll,
+        args.perf_delay_secs, args.perf_secs,
     )
 
     log_path = args.log_dir / f"{args.log_prefix}{batch_id}_{algorithm}.log"
@@ -677,6 +694,8 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
         # DAG-Fluid pool CPUs only; every other algorithm halts regardless.
         "idle_mode": "poll" if args.idle_poll and algorithm.startswith("dagfluid") else "hlt",
         "fluid_pool_cpus": fluid_pool_cpus,
+        "perf_delay_secs": args.perf_delay_secs,
+        "perf_secs": args.perf_secs,
         **selection_info,
         # This algorithm's own offline verdict for the staged set (the
         # shared "offline_accepted" in selection_info is Federated's).
@@ -801,7 +820,15 @@ def parse_args():
                         "with --trials-jsonl, else <results root>/<timestamp>_pool; results root = "
                         "$AWKERNEL_TRIALS_DIR or ~/ws/awkernel_script/rd_gen_trials)")
     p.add_argument("--log-prefix", default="trace_")
-    p.add_argument("--marker", default="TRACE_END", help="string that marks trace completion in the growing log")
+    p.add_argument("--marker", default="PERF_END",
+                   help="string that marks the end of the measurement output in the growing log "
+                        "(default: PERF_END, printed after the timeline's TRACE_END)")
+    p.add_argument("--perf-delay-secs", type=int, default=DEFAULT_PERF_DELAY_SECS,
+                   help="seconds after boot before recording starts (AWKERNEL_PERF_DELAY_SECS at build "
+                        f"time, default: {DEFAULT_PERF_DELAY_SECS})")
+    p.add_argument("--perf-secs", type=int, default=DEFAULT_PERF_SECS,
+                   help="length of the recording window in seconds (AWKERNEL_PERF_SECS at build time, "
+                        f"default: {DEFAULT_PERF_SECS})")
     p.add_argument("--stall-secs", type=int, default=120,
                    help="give up on a trial once the target has printed something and then nothing "
                         "for this many seconds (Awkernel hung), record it as outcome=stalled and stop "
@@ -811,7 +838,7 @@ def parse_args():
                     help="hard cap per trial while waiting for the marker -- keep above "
                          "kernel/src/config.rs's AUTO_REBOOT_SECS (currently 50000s) plus some "
                          "PXE-boot overhead, since a cap shorter than that can move on to the "
-                         "next trial before a large trace's dump_to_console() finishes writing, "
+                         "next trial before a large report finishes printing, "
                          "truncating it")
     p.add_argument("--ssh-wait-secs", type=int, default=360,
                     help="how long to wait for the target to come back up before a trial -- "

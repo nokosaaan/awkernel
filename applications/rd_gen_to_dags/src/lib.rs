@@ -219,6 +219,11 @@ pub async fn run() {
     {
         match build_dag(dag_data, federated_assignment).await {
             Ok(dag) => {
+                #[cfg(feature = "perf_report")]
+                awkernel_async_lib::task::perf::report::set_dag_label(
+                    dag.get_id(),
+                    &alloc::format!("file={index}"),
+                );
                 built.push((index, dag.get_id()));
                 success_build_dags.push(dag);
             }
@@ -319,9 +324,16 @@ pub async fn run() {
     // `dags_data` is in, since both came from independent, deterministic
     // parses of the same input, so this zip lines each DAG up with its own
     // decision.
-    for (dag_data, assignment) in dags_data.into_iter().zip(assignments) {
+    for (index, (dag_data, assignment)) in dags_data.into_iter().zip(assignments).enumerate() {
         match build_dag_vfed(dag_data, assignment).await {
             Ok(dag) => {
+                #[cfg(feature = "perf_report")]
+                awkernel_async_lib::task::perf::report::set_dag_label(
+                    dag.get_id(),
+                    &alloc::format!("file={index}"),
+                );
+                #[cfg(not(feature = "perf_report"))]
+                let _ = index;
                 success_build_dags.push(dag);
             }
             Err(e) => {

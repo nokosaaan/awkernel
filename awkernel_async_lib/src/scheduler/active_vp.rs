@@ -32,6 +32,7 @@
 //!   way); out-of-range ids are rejected via `.get()`, not indexed.
 //! - Does not log, format, or call user code.
 
+use super::perf_wake;
 use super::{
     get_priority, peek_preemption_pending, push_preemption_pending, ClusteredTask, ConditionalNext,
     Scheduler, SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
@@ -290,13 +291,14 @@ pub struct ActiveVpScheduler {
 
 impl Scheduler for ActiveVpScheduler {
     fn wake_task(&self, task: Arc<Task>) {
-        let (wake_time, absolute_deadline, node_priority, cpu_set, leading_cpu) = {
+        let (wake_time, absolute_deadline, node_priority, cpu_set, leading_cpu, released) = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let dag_info = info.get_dag_info();
             match info.scheduler_type {
                 SchedulerType::ActiveVp(cpu_set, leading_cpu) => {
                     let wake_time = awkernel_lib::delay::uptime();
+                    perf_wake::begin();
                     let (absolute_deadline, node_priority) = if let Some(ref dag_info) = dag_info {
                         if is_job_release_wake(dag_info, info.state) {
                             replenish(cpu_set);
@@ -308,6 +310,7 @@ impl Scheduler for ActiveVpScheduler {
                     } else {
                         (wake_time, 0)
                     };
+                    let released = perf_wake::take();
 
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
@@ -319,6 +322,7 @@ impl Scheduler for ActiveVpScheduler {
                         node_priority,
                         cpu_set,
                         leading_cpu,
+                        released,
                     )
                 }
                 _ => unreachable!(),
@@ -350,7 +354,8 @@ impl Scheduler for ActiveVpScheduler {
         // (e.g. a passive-VP is currently using a now-eligible core; V-Fed
         // active-VPs always outrank it via `PriorityInfo`'s packed
         // scheduler-class tier).
-        if !self.invoke_preemption(task.clone()) {
+        if !perf_wake::enqueue_and_decide(&task, released, || self.invoke_preemption(task.clone()))
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let queue = data.get_or_insert_with(|| ActiveVpQueue::new(num_cpu()));

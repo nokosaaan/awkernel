@@ -47,6 +47,15 @@ spinlock = ["awkernel_lib/spinlock"]
 clippy = []
 perf = []
 period-index-propagation = ["perf"]
+# Evaluation report of the perf module (`task::perf::report`), the same one
+# as the JSA evaluation (eval/jsa-main): per-CPU statistics of the perf
+# states and of the scheduling path, and the response time of every DAG job,
+# recorded for one window and printed as `PERF_*` lines afterwards. The
+# `trace` module (`TRACE_*`) is independent of it.
+perf_report = ["perf", "period-index-propagation"]
+# The per-CPU execution timeline (`task::perf::timeline`, `TRACE_*`) with the
+# DAG-Fluid measurements. Without it, none of its hooks is compiled.
+perf_timeline = ["perf"]
 
 # DAG-Fluid's per-core dispatch, event-driven variant (③): a segment
 # arrives when the previous one's completion gate finishes, and the planner

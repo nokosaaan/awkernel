@@ -116,9 +116,9 @@ static DAGS: Mutex<Dags> = Mutex::new(Dags::new()); // Set of DAGs.
 /// has a `dag_id`) but then failed to build -- e.g. rejected by admission
 /// control, or a link-count/arity error -- and so was never spawned and
 /// never appears in `TRACE_TASK`. Recorded independently of the trace
-/// window (see `task::trace`'s `start`/`stop`) because DAG building
+/// window (see `task::perf::timeline`'s `start`/`stop`) because DAG building
 /// typically finishes before auto-trace's start delay elapses; read out by
-/// `task::trace::dump_to_console`, which turns each entry into a
+/// `task::perf::timeline::dump_to_console`, which turns each entry into a
 /// `TRACE_BUILD_MISS` line so host-side tooling (`plot_trace.py`) can count
 /// it as a miss alongside runtime deadline misses instead of it silently
 /// vanishing.
@@ -133,7 +133,7 @@ pub fn record_build_failure(dag_id: u32, reason: String) {
 }
 
 /// Drain and return every build failure recorded so far via
-/// `record_build_failure`. Used by `task::trace::dump_to_console`.
+/// `record_build_failure`. Used by `task::perf::timeline::dump_to_console`.
 pub fn take_build_failures() -> Vec<(u32, String)> {
     let mut node = MCSNode::new();
     let mut failures = BUILD_FAILURES.lock(&mut node);
@@ -433,6 +433,10 @@ pub struct Dag {
     next_release_time: AtomicU64,
     #[cfg(target_pointer_width = "32")]
     next_release_time: Mutex<u64>,
+
+    /// The same target in nanoseconds, for the job table of the perf report.
+    #[cfg(feature = "perf_report")]
+    next_release_ns: AtomicU64,
 
     #[cfg(feature = "perf")]
     response_info: Mutex<ResponseInfo>,
@@ -783,6 +787,12 @@ impl Dag {
     fn set_next_release_time(&self, target: Instant) {
         let release_time = target.uptime().as_micros() as u64;
 
+        #[cfg(feature = "perf_report")]
+        self.next_release_ns.store(
+            u64::try_from(target.uptime().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+
         #[cfg(target_pointer_width = "64")]
         self.next_release_time
             .store(release_time, Ordering::Release);
@@ -863,6 +873,24 @@ impl Dag {
                     absolute_deadline: release_time + relative_deadline_us,
                 };
                 jobs.insert(job, job_info);
+
+                // The job's release as the scheduler sees it: this runs in the
+                // `wake_task` of the scheduler, after the source has become
+                // runnable and before it is enqueued (see
+                // `scheduler::perf_wake`).
+                #[cfg(feature = "perf_report")]
+                {
+                    let release_ns = self.next_release_ns.load(Ordering::Acquire);
+                    let relative_ns =
+                        u64::try_from(relative_deadline.as_nanos()).unwrap_or(u64::MAX);
+                    crate::task::perf::report::on_job_release(
+                        self.id,
+                        job,
+                        release_ns,
+                        release_ns.saturating_add(relative_ns),
+                    );
+                }
+
                 return JobTimingSnapshot {
                     job: Some(job_info),
                     timing,
@@ -923,14 +951,26 @@ impl Dag {
 
         let mut graph_node = MCSNode::new();
         let mut graph = self.graph.lock(&mut graph_node);
+        // The end of a sink callback ends its job (the response time of the
+        // perf report).
+        #[cfg(feature = "perf_report")]
+        let is_sink = graph
+            .neighbors_directed(node_idx, Direction::Outgoing)
+            .next()
+            .is_none();
+
         let node_info = graph.node_weight_mut(node_idx).unwrap();
         node_info.num_finished += 1;
         let finished_job = node_info.num_finished - 1;
+        #[cfg(feature = "perf_report")]
+        if is_sink {
+            crate::task::perf::report::on_job_finish(self.id, finished_job);
+        }
         #[cfg(feature = "dagfluid_node")]
         crate::dag_sched::node_table::note_job_done(self.id, node_idx.index() as u32, finished_job);
-        #[cfg(feature = "perf")]
-        crate::task::trace::record_dag_event(crate::task::trace::DagJobEvent {
-            kind: crate::task::trace::DAG_EV_NODE_DONE,
+        #[cfg(feature = "perf_timeline")]
+        crate::task::perf::timeline::record_dag_event(crate::task::perf::timeline::DagJobEvent {
+            kind: crate::task::perf::timeline::DAG_EV_NODE_DONE,
             dag_id: self.id,
             node_id: node_idx.index() as u32,
             job: finished_job,
@@ -1118,6 +1158,8 @@ impl Dags {
                     next_release_time: AtomicU64::new(u64::MAX),
                     #[cfg(target_pointer_width = "32")]
                     next_release_time: Mutex::new(u64::MAX),
+                    #[cfg(feature = "perf_report")]
+                    next_release_ns: AtomicU64::new(u64::MAX),
 
                     #[cfg(feature = "perf")]
                     response_info: Mutex::new(ResponseInfo::new()),
@@ -1174,7 +1216,7 @@ pub fn get_node_priority(dag_id: u32, node_id: u32) -> u64 {
 
 /// `(dag_id, src_node_id, dst_node_id)` of every edge of every registered DAG.
 ///
-/// Used by the trace dump (`task::trace::dump_to_console`) so the host can
+/// Used by the trace dump (`task::perf::timeline::dump_to_console`) so the host can
 /// reconstruct the DAG topology (e.g. critical-path analysis) from a serial
 /// log alone.  Node ids match `DagInfo::node_id`.
 pub fn get_all_dag_edges() -> Vec<(u32, u32, u32)> {

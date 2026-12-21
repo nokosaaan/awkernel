@@ -81,10 +81,6 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
             SchedulerType::PrioritizedFIFO(31),
         );
 
-        // Auto-trace for real hardware (no shell input available).
-        #[cfg(feature = "perf")]
-        spawn_auto_trace();
-
         // Auto-reboot for real hardware (see config::AUTO_REBOOT_* doc).
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         spawn_auto_reboot();
@@ -102,7 +98,13 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         #[cfg(feature = "period-index-propagation")]
         let mut last_print = awkernel_lib::time::Instant::now();
 
+        #[cfg(feature = "perf_report")]
+        let mut report_window = PerfReportWindow::new();
+
         loop {
+            #[cfg(feature = "perf_report")]
+            report_window.poll();
+
             #[cfg(feature = "period-index-propagation")]
             if last_print.elapsed().as_secs() >= PERF_PRINT_INTERVAL_SECS {
                 // awkernel_async_lib::task::perf::print_timestamp_table();
@@ -115,6 +117,9 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
             }
 
             let dur = wake_task(); // Wake executable tasks periodically.
+
+            #[cfg(feature = "perf_report")]
+            let dur = report_window.max_sleep(dur);
 
             // Wake up other CPUs if there are any tasks to run. This runs before
             // the sleep, because `wake_cpu(0)` on CPU 0 does nothing, so a task
@@ -183,62 +188,11 @@ fn make_stdin_nonblocking() -> std::io::Result<()> {
     awkernel_lib::file_control::set_nonblocking(fd)
 }
 
-/// Spawn a task that records a task execution trace automatically after boot
-/// Set by `spawn_auto_trace` right after `trace::dump_to_console()`
-/// returns, so `spawn_auto_reboot` can reboot as soon as the dump is
-/// actually done instead of guessing at a fixed wall-clock delay. Defined
-/// unconditionally (not under `#[cfg(feature = "perf")]`) because
-/// `spawn_auto_reboot` reads it regardless of whether that feature -- and
-/// thus `spawn_auto_trace` itself -- is compiled in at all; if it never
-/// gets set (auto-trace disabled, `perf` off, or the trace task panics),
-/// `spawn_auto_reboot`'s own `AUTO_REBOOT_SECS` cap is what keeps the
-/// machine from waiting forever.
-static AUTO_TRACE_DONE: AtomicBool = AtomicBool::new(false);
-
-/// Records a task execution trace automatically after boot (see
-/// `config::AUTO_TRACE_*`), and dumps it to the serial console.
-///
-/// This replaces the shell commands on real hardware, where the serial
-/// console is output-only (viewed with minicom on the host).
-#[cfg(feature = "perf")]
-fn spawn_auto_trace() {
-    use awkernel_async_lib::task::trace;
-    use core::time::Duration;
-
-    if !config::AUTO_TRACE_ENABLED {
-        return;
-    }
-
-    task::spawn(
-        "[Awkernel] auto trace".into(),
-        async {
-            awkernel_async_lib::sleep(Duration::from_secs(config::AUTO_TRACE_START_DELAY_SECS))
-                .await;
-
-            log::info!(
-                "auto trace: recording for {} seconds.",
-                config::AUTO_TRACE_DURATION_SECS
-            );
-            trace::start();
-
-            awkernel_async_lib::sleep(Duration::from_secs(config::AUTO_TRACE_DURATION_SECS)).await;
-
-            trace::stop();
-            log::info!("auto trace: recording finished; dumping.");
-            trace::dump_to_console();
-            AUTO_TRACE_DONE.store(true, Ordering::SeqCst);
-
-            Ok(())
-        },
-        SchedulerType::PrioritizedFIFO(31),
-    );
-}
-
-/// Reboots the machine once the auto-trace dump is confirmed done (see
-/// `AUTO_TRACE_DONE`), or after `AUTO_REBOOT_SECS` regardless as a safety
-/// net (auto-trace disabled/not compiled in, or its task never finishes)
-/// -- see `config::AUTO_REBOOT_*`'s own doc for why a reboot is needed at
-/// all here.
+/// Reboots the machine `config::AUTO_REBOOT_SECS` after boot, as a safety
+/// net for a real machine without shell input: the perf report window
+/// (`perf_report`) reboots it as soon as the report is printed, and this
+/// task covers a build without it, or a window that never ends. See
+/// `config::AUTO_REBOOT_*` for why a reboot is needed at all.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn spawn_auto_reboot() {
     use core::time::Duration;
@@ -247,30 +201,86 @@ fn spawn_auto_reboot() {
         return;
     }
 
-    const POLL_INTERVAL_SECS: u64 = 2;
-
     task::spawn(
         "[Awkernel] auto reboot".into(),
         async {
-            let max_polls = config::AUTO_REBOOT_SECS / POLL_INTERVAL_SECS;
-            let mut polls = 0;
-            while !AUTO_TRACE_DONE.load(Ordering::SeqCst) && polls < max_polls {
-                awkernel_async_lib::sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
-                polls += 1;
-            }
-
-            if AUTO_TRACE_DONE.load(Ordering::SeqCst) {
-                log::info!("auto reboot: trace dump confirmed done, rebooting now.");
-            } else {
-                log::warn!(
-                    "auto reboot: trace dump never signalled done within {}s, rebooting anyway.",
-                    config::AUTO_REBOOT_SECS
-                );
-            }
+            awkernel_async_lib::sleep(Duration::from_secs(config::AUTO_REBOOT_SECS)).await;
+            log::warn!(
+                "auto reboot: {}s after boot, rebooting.",
+                config::AUTO_REBOOT_SECS
+            );
             awkernel_lib::arch::x86_64::power::reboot();
         },
         SchedulerType::PrioritizedFIFO(31),
     );
+}
+
+/// The window of the perf report (`perf_report`), as in the JSA evaluation
+/// (eval/jsa-main): the primary CPU starts recording
+/// `config::PERF_REPORT_DELAY_SECS` after boot, stops after
+/// `config::PERF_REPORT_SECS`, and prints the report (`PERF_BEGIN` ..
+/// `PERF_END`; with `perf_timeline`, the timeline's `TRACE_BEGIN` ..
+/// `TRACE_END` inside it). It runs in this loop of the primary CPU, not in a
+/// task. Then it reboots the machine if `config::AUTO_REBOOT_ENABLED`
+/// (x86_64), so that a real machine without shell input returns to its own
+/// OS by itself.
+#[cfg(feature = "perf_report")]
+struct PerfReportWindow {
+    /// 0: waiting, 1: recording, 2: printed.
+    phase: u8,
+}
+
+#[cfg(feature = "perf_report")]
+impl PerfReportWindow {
+    /// The longest sleep of the primary CPU while the window is not printed
+    /// yet, so that the window opens and closes on time.
+    const MAX_SLEEP: core::time::Duration = core::time::Duration::from_millis(100);
+
+    const fn new() -> Self {
+        Self { phase: 0 }
+    }
+
+    fn max_sleep(&self, dur: Option<core::time::Duration>) -> Option<core::time::Duration> {
+        if self.phase >= 2 {
+            return dur;
+        }
+        Some(dur.map_or(Self::MAX_SLEEP, |dur| dur.min(Self::MAX_SLEEP)))
+    }
+
+    fn poll(&mut self) {
+        use awkernel_async_lib::task::perf::report;
+
+        let now_us = awkernel_lib::delay::uptime();
+        let start_us = config::PERF_REPORT_DELAY_SECS.saturating_mul(1_000_000);
+        let end_us = start_us.saturating_add(config::PERF_REPORT_SECS.saturating_mul(1_000_000));
+
+        match self.phase {
+            0 if now_us >= start_us => {
+                log::info!(
+                    "perf report: recording for {} seconds.",
+                    config::PERF_REPORT_SECS
+                );
+                report::start();
+                self.phase = 1;
+            }
+            1 if now_us >= end_us => {
+                report::stop();
+                report::print();
+                self.phase = 2;
+
+                // Reboot here, once the UART has sent the end of the report,
+                // rather than waiting for `spawn_auto_reboot`.
+
+                #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+                if config::AUTO_REBOOT_ENABLED {
+                    // Let the UART send the last bytes of its FIFO.
+                    awkernel_lib::delay::wait_millisec(1000);
+                    awkernel_lib::arch::x86_64::power::reboot();
+                }
+            }
+            _ => (),
+        }
+    }
 }
 
 #[cfg(not(feature = "std"))]

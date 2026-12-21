@@ -66,6 +66,13 @@ dagfluid_idle_poll = ["awkernel_async_lib/dagfluid_idle_poll"]
 # whatever the core's speed) instead of a calibrated amount of work.
 cpu_time_work = ["awkernel_async_lib/cpu_time_work"]
 
+# Label each DAG in the perf report (`PERF_DAG`) with the index of the DAG
+# file it was built from (`file=<index>`). Enable it through the userland's
+# `perf_report`, which also enables `awkernel_async_lib/perf_report` for the
+# kernel. It does not forward that feature itself: the forward would also
+# reach the build-dependency `awkernel_async_lib` (std) of `build.rs`.
+perf_report = []
+
 # For test
 std = ["awkernel_lib/std", "awkernel_async_lib/std"]
 
