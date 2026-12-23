@@ -28,7 +28,7 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
-use crate::sleep_task::Sleep;
+use crate::sleep_until_task::SleepUntil;
 #[cfg(feature = "period-index-propagation")]
 use crate::task::perf::{get_period_index, update_cycle_start_timestamp};
 use alloc::boxed::Box;
@@ -121,7 +121,7 @@ pub(crate) fn interval_at(start: Instant, period: Duration, _dag_id: u32) -> Int
 
 pub struct Interval {
     next_tick_target: Instant,
-    delay: Option<Pin<Box<Sleep>>>,
+    delay: Option<Pin<Box<SleepUntil>>>,
     period: Duration,
     period_nanos: u128,
     missed_tick_behavior: MissedTickBehavior,
@@ -164,20 +164,22 @@ impl Stream for Interval {
 
         if self.delay.is_none() {
             let now = Instant::now();
-            // The tick is already due: return it now. A `Sleep` always
-            // returns `Pending` on its first poll and is woken later through
-            // the primary CPU's sleep queue (`scheduler::sleep_task`), even
-            // for a zero wait. A DAG-Fluid node runs only in its own slot, so
-            // a source first polled inside its job-0 slot would otherwise go
-            // back to sleep and could miss the whole slot waiting for that
-            // wake-up (2.7-4.3 ms on the real machine, 2026-11-30).
+            // The tick is already due: return it now instead of going through
+            // the primary CPU's sleep queue. A DAG-Fluid node runs only in its
+            // own slot, so a source first polled inside its job-0 slot would
+            // otherwise go back to sleep and could miss the whole slot waiting
+            // for that wake-up (2.7-4.3 ms on the real machine, 2026-11-30).
             if now >= tick_time {
                 self.advance(tick_time, now);
                 return Poll::Ready(Some(tick_time));
             }
-            let wait_duration = tick_time.saturating_duration_since(now);
-            let sleep_future = Box::pin(Sleep::new(wait_duration));
-            self.delay = Some(sleep_future);
+            // Sleep until the tick's time, not for the time left: the task
+            // may be preempted before the sleep is registered, and a
+            // duration computed before that would then start too late. A
+            // DAG-Fluid source stopped here by the end of its slot resumed
+            // at its next release and slept through most of a period
+            // (95-454 ms on the real machine, 2026-12-23).
+            self.delay = Some(Box::pin(SleepUntil::new(tick_time)));
         }
 
         let sleep_future = self.delay.as_mut().unwrap();
@@ -201,7 +203,7 @@ mod tests {
     use futures::task::noop_waker_ref;
 
     /// A tick that is already due is returned by the first poll itself,
-    /// without a `Sleep` (whose first poll is always `Pending`).
+    /// without a sleep.
     #[test]
     fn due_tick_is_ready_on_first_poll() {
         let start = Instant::now();
@@ -214,6 +216,26 @@ mod tests {
         }
         assert!(interval.delay.is_none());
         assert_eq!(interval.next_tick_target(), start + period);
+    }
+
+    /// Preempted between choosing the sleep and registering it, until after
+    /// the tick: the tick is returned at once, and the next one is on time.
+    #[test]
+    fn a_sleep_registered_too_late_does_not_delay_the_tick() {
+        let period = Duration::from_secs(3600);
+        let Some(start) = Instant::now().checked_sub(Duration::from_micros(1)) else {
+            return; // the test process started less than 1 us ago
+        };
+        let mut interval = interval_at(start, period, 0);
+        interval.delay = Some(Box::pin(SleepUntil::new(start)));
+        let mut interval = pin!(interval);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        match interval.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(t)) => assert_eq!(t, start),
+            _ => panic!("the tick has passed"),
+        }
+        assert_eq!(interval.next_tick_target(), start + period);
+        assert!(interval.as_mut().poll_next(&mut cx).is_pending());
     }
 
     /// Burst: a tick missed by more than one period is caught up one period

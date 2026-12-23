@@ -44,6 +44,7 @@
 //! analogous precondition).
 
 pub mod dp_switch;
+pub(crate) mod overrun;
 pub mod slot_measure;
 pub mod switch_table;
 
@@ -72,7 +73,7 @@ use awkernel_lib::{
 };
 use core::{
     cmp::max,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use switch_table::NodeSlot;
 
@@ -242,11 +243,10 @@ fn node_on_job(dag_id: u32, node_id: u32, job: u64) -> bool {
     crate::dag_sched::node_table::node(dag_id, node_id).is_none_or(|entry| entry.done_jobs() == job)
 }
 
-/// With [`NODE_SLOTS`]: whether `dag_id`'s node `node_id` has overrun at
-/// `now`: every slot of the job it is on has passed (the end of the last
+/// With [`NODE_SLOTS`]: when `dag_id`'s node `node_id` overruns: every slot of the job it is on has passed (the end of the last
 /// segment it is active in, `release + offset + d`) and it has not finished
 /// that job. Such a node runs only in time no DAG is entitled to (no-DAG
-/// slots). False when the job's release cannot be known.
+/// slots). `None` when the job's release cannot be known.
 ///
 /// Before the source has recorded any release, job `k` is taken to be
 /// released at `release_origin::t0() + k * period` (the offline table's
@@ -254,26 +254,19 @@ fn node_on_job(dag_id: u32, node_id: u32, job: u64) -> bool {
 /// source that missed its job-0 slot was never overrun, so it never ran,
 /// so it never recorded a release: the DAG stopped for good (2026-11-30,
 /// `dagfluid_node`, 726 DAGs over 227 trials).
-fn node_overrun(dag_id: u32, node_id: u32, now: awkernel_lib::time::Instant) -> bool {
-    let Some(entry) = crate::dag_sched::node_table::node(dag_id, node_id) else {
-        return false;
-    };
-    let Some(ring) = crate::dag_sched::job_table::job_ring(dag_id) else {
-        return false;
-    };
+fn overrun_at(dag_id: u32, node_id: u32) -> Option<awkernel_lib::time::Instant> {
+    let entry = crate::dag_sched::node_table::node(dag_id, node_id)?;
+    let ring = crate::dag_sched::job_table::job_ring(dag_id)?;
     let latest = match ring.latest() {
         Ok(Some(latest)) => latest,
-        Ok(None) => match crate::dag_sched::release_origin::t0() {
-            Some(t0) => crate::dag_sched::job_table::ActiveJob {
-                job: 0,
-                release: t0,
-            },
-            None => return false,
+        Ok(None) => crate::dag_sched::job_table::ActiveJob {
+            job: 0,
+            release: crate::dag_sched::release_origin::t0()?,
         },
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let template = ring.template();
-    let Some(last_end) = template
+    let last_end = template
         .segments()
         .iter()
         // A segment without a node list (`τ_seq`) runs every node.
@@ -281,10 +274,7 @@ fn node_overrun(dag_id: u32, node_id: u32, now: awkernel_lib::time::Instant) -> 
             segment.active_nodes.is_empty() || segment.active_nodes.contains(&node_id)
         })
         .map(|segment| segment.offset + segment.relative_deadline)
-        .max()
-    else {
-        return false;
-    };
+        .max()?;
     // Releases are strictly periodic (`job_table`).
     let job = entry.done_jobs();
     let release = if job >= latest.job {
@@ -298,19 +288,70 @@ fn node_overrun(dag_id: u32, node_id: u32, now: awkernel_lib::time::Instant) -> 
             .and_then(|k| template.period().checked_mul(k))
             .and_then(|back| latest.release.checked_sub(back))
     };
-    release.is_some_and(|release| now >= release + last_end)
+    release.map(|release| release + last_end)
+}
+
+/// Whether `dag_id`'s node `node_id` has overrun at `now` (see
+/// [`overrun_at`]).
+#[cfg_attr(feature = "no_preempt", allow(dead_code))]
+fn node_overrun(dag_id: u32, node_id: u32, now: awkernel_lib::time::Instant) -> bool {
+    overrun_at(dag_id, node_id).is_some_and(|at| now >= at)
+}
+
+/// Per CPU: DAG-Fluid nodes taken from the ready queues right after a sleep
+/// that only the idle safety net ended (`awkernel_lib::cpu::NetWake`):
+/// nobody had asked the CPU to wake up, or it had been asked and still
+/// slept. Each one is a wake-up the scheduler missed, delayed by up to the
+/// safety net's interval. A node another CPU is already being woken for
+/// ([`overrun::wake_under_way`]) is not counted. Dumped with the trace as
+/// `TRACE_NET`.
+static NET_PICKUPS: [[AtomicUsize; 2]; NUM_MAX_CPU] =
+    array![_ => [const { AtomicUsize::new(0) }; 2]; NUM_MAX_CPU];
+
+fn count_net_pickup(cpu_id: usize, wake: awkernel_lib::cpu::NetWake) {
+    let index = match wake {
+        awkernel_lib::cpu::NetWake::None => return,
+        awkernel_lib::cpu::NetWake::NotRequested => 0,
+        awkernel_lib::cpu::NetWake::RequestLost => 1,
+    };
+    if let Some(count) = NET_PICKUPS.get(cpu_id).and_then(|counts| counts.get(index)) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `cpu_id`'s [`NET_PICKUPS`] so far: (not requested, request lost).
+#[cfg(feature = "perf_timeline")]
+pub(crate) fn net_pickups(cpu_id: usize) -> (usize, usize) {
+    NET_PICKUPS.get(cpu_id).map_or((0, 0), |[missed, lost]| {
+        (missed.load(Ordering::Relaxed), lost.load(Ordering::Relaxed))
+    })
+}
+
+/// Make the idle `cpu` look at the ready nodes; it may be the calling CPU,
+/// which `wake_cpu` ignores.
+fn wake_pool_cpu(cpu: usize) {
+    let _guard = awkernel_lib::interrupt::InterruptGuard::new();
+    if cpu == awkernel_lib::cpu::cpu_id() {
+        awkernel_lib::cpu::skip_sleep();
+    } else {
+        awkernel_lib::cpu::wake_cpu(cpu);
+    }
 }
 
 /// For `dp_switch`: take the overrun ready node with the earliest deadline.
 #[cfg_attr(feature = "no_preempt", allow(dead_code))]
 pub(crate) fn take_overrun_node() -> Option<Arc<Task>> {
-    let mut node = MCSNode::new();
-    let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-    let mut node_inner = MCSNode::new();
-    let mut data = SCHEDULER.data.lock(&mut node_inner);
-    (*data)
-        .as_mut()?
-        .take_overrun(awkernel_lib::time::Instant::now())
+    let task = {
+        let mut node = MCSNode::new();
+        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+        let mut node_inner = MCSNode::new();
+        let mut data = SCHEDULER.data.lock(&mut node_inner);
+        (*data)
+            .as_mut()
+            .and_then(|data| data.take_overrun(awkernel_lib::time::Instant::now()))
+    };
+    overrun::arm_deferred();
+    task
 }
 
 /// For `dp_switch`: whether `task` is a DAG-Fluid node that has overrun.
@@ -463,21 +504,25 @@ impl DpWrapData {
     }
 
     /// For a no-DAG slot: take the overrun ready node (see
-    /// [`node_overrun`]) with the earliest deadline, if any.
+    /// [`overrun_at`]) with the earliest deadline, if any. The nodes left
+    /// behind are handled by [`overrun::after_look`]; the caller must call
+    /// [`overrun::arm_deferred`] once it has released the locks.
     fn take_overrun(&mut self, now: awkernel_lib::time::Instant) -> Option<Arc<Task>> {
         let before = self.ready_nodes.len();
         self.ready_nodes
             .retain(|_, entry| !is_finished(&entry.task));
         let dropped = before - self.ready_nodes.len();
         NUM_DAG_POOL_TASK_IN_QUEUE.fetch_sub(dropped as u32, Ordering::Relaxed);
+        let mut scan = overrun::Scan::default();
         let key = self
             .ready_nodes
             .iter()
-            .filter(|(&(dag_id, node_id), _)| node_overrun(dag_id, node_id, now))
+            .filter(|(&(dag_id, node_id), _)| scan.add(overrun_at(dag_id, node_id), now))
             // `DpWrapTask`'s order puts the earliest deadline last.
             .max_by(|(_, a), (_, b)| a.cmp(b))
-            .map(|(&key, _)| key)?;
-        self.remove_node(key)
+            .map(|(&key, _)| key);
+        overrun::after_look(awkernel_lib::cpu::cpu_id(), scan, key.is_some());
+        self.remove_node(key?)
     }
 }
 
@@ -540,7 +585,7 @@ impl Scheduler for DpWrapScheduler {
         }
 
         let mut node = MCSNode::new();
-        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+        let guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
         if let (true, Some(node_id)) = (NODE_SLOTS, node_id) {
             // Per-node slots: the node enters the ready set here, and the
             // CPU holding its slot switches to it (no `invoke_preemption`).
@@ -586,19 +631,22 @@ impl Scheduler for DpWrapScheduler {
                     if get_task_running(cpu).task_id != 0 {
                         dp_switch::nudge_cpu(cpu);
                     } else {
-                        awkernel_lib::cpu::wake_cpu(cpu);
+                        wake_pool_cpu(cpu);
                     }
                 }
             }
+            drop(guard);
             // Already overrun: an idle CPU in a no-DAG slot runs it now.
-            if node_overrun(dag_id, node_id, awkernel_lib::time::Instant::now()) {
-                if let Some(cpu) = (1..awkernel_lib::cpu::num_cpu()).find(|&cpu| {
-                    in_dagfluid_pool(cpu)
-                        && entitlement_of(cpu).is_none()
-                        && get_task_running(cpu).task_id == 0
-                }) {
-                    awkernel_lib::cpu::wake_cpu(cpu);
-                }
+            // Otherwise one looks at the time it overruns, in case no slot
+            // takes it before.
+            let mut scan = overrun::Scan::default();
+            if scan.add(
+                overrun_at(dag_id, node_id),
+                awkernel_lib::time::Instant::now(),
+            ) {
+                overrun::wake_idle_cpu();
+            } else if let Some(at) = scan.next {
+                overrun::arm(at);
             }
             return;
         }
@@ -630,6 +678,7 @@ impl Scheduler for DpWrapScheduler {
 
     fn get_next(&self) -> Option<Arc<Task>> {
         let cpu_id = awkernel_lib::cpu::cpu_id();
+        let mut net_wake = awkernel_lib::cpu::take_net_wake();
         let (dag_id, slot) = own_slot();
         if NODE_SLOTS && dag_id.is_none() && !in_dagfluid_pool(cpu_id) {
             return None;
@@ -656,7 +705,13 @@ impl Scheduler for DpWrapScheduler {
                 Some(task)
             }
             // A no-DAG slot runs only overrun nodes.
-            (true, None, _) => Some(data.take_overrun(awkernel_lib::time::Instant::now())),
+            (true, None, _) => {
+                let now = awkernel_lib::time::Instant::now();
+                if overrun::wake_under_way(now) {
+                    net_wake = awkernel_lib::cpu::NetWake::None;
+                }
+                Some(data.take_overrun(now))
+            }
             _ => None,
         };
         if let Some(task) = node_task {
@@ -671,6 +726,7 @@ impl Scheduler for DpWrapScheduler {
                 set_current_task(cpu_id, task.id);
                 dp_switch::measure::decided(cpu_id, task.id);
             }
+            count_net_pickup(cpu_id, net_wake);
             return Some(task);
         }
 
@@ -697,6 +753,7 @@ impl Scheduler for DpWrapScheduler {
                 // successor of an idle-path switch (`dp_switch::measure`).
                 dp_switch::measure::decided(cpu_id, task.task.id);
             }
+            count_net_pickup(cpu_id, net_wake);
 
             return Some(task.task);
         }

@@ -89,9 +89,12 @@
 //! is logged; the CPU then runs out of plan and is recovered the same way
 //! at the next wake.
 
-use super::job_table::SegmentTemplate;
 #[cfg(feature = "dagfluid_event")]
 use super::job_table::{self, JobRing};
+use super::{
+    job_table::SegmentTemplate,
+    keep_cpu::{Block, KeepCpu, Owner},
+};
 use crate::scheduler::dp_wrap::{
     dp_switch,
     switch_table::{self, NodeSlot, SwitchEntry, SwitchTableError, SWITCH_TABLE_CAPACITY},
@@ -130,6 +133,8 @@ pub struct ActiveSegment<'a> {
     /// [`switch_table::ANY_NODE`] (per-node mode, a segment without its own
     /// node list, i.e. `τ_seq`) instead of per-DAG slots.
     pub any_node: bool,
+    /// The segment ends with this DP (only [`KeepCpu`] looks at it).
+    pub due: bool,
 }
 
 /// One DAG as the plan computation sees it.
@@ -201,11 +206,13 @@ pub fn plan_window(
     end: Instant,
     num_cpus: usize,
 ) -> Vec<Vec<SwitchEntry>> {
-    plan_window_with(dags, start, end, num_cpus, PER_NODE)
+    plan_window_with(dags, start, end, num_cpus, PER_NODE, None)
 }
 
 /// [`plan_window`] with the slot granularity given explicitly (per node if
-/// `per_node`, else per DAG). The offline table builder
+/// `per_node`, else per DAG). With `keep`, threads stay on their CPU from
+/// one DP to the next where possible (`dag_sched::keep_cpu`); pass the same
+/// one for consecutive windows. The offline table builder
 /// (`dag_sched::fluid_table`) calls it on the host.
 pub fn plan_window_with(
     dags: &[PlanDag<'_>],
@@ -213,6 +220,7 @@ pub fn plan_window_with(
     end: Instant,
     num_cpus: usize,
     per_node: bool,
+    mut keep: Option<&mut KeepCpu>,
 ) -> Vec<Vec<SwitchEntry>> {
     let mut plans: Vec<Vec<SwitchEntry>> = vec![Vec::new(); num_cpus];
     if end <= start || num_cpus == 0 {
@@ -267,12 +275,13 @@ pub fn plan_window_with(
                             rate: segment.rate,
                             nodes: if per_node { &segment.active_nodes } else { &[] },
                             any_node: per_node && segment.active_nodes.is_empty(),
+                            due: seg_end == dp_end,
                         });
                     }
                 }
             }
         }
-        plan_dp(&active, dp_start, dp_end, &mut plans);
+        plan_dp(&active, dp_start, dp_end, &mut plans, keep.as_deref_mut());
     }
     plans
 }
@@ -280,55 +289,74 @@ pub fn plan_window_with(
 /// Append each CPU's switch points for one DP `[dp_start, dp_end)` running
 /// the `active` segments to `plans` (one per pool CPU): McNaughton's wrap
 /// of one block of length `rate` per thread (each of `nodes`, or
-/// `concurrency` anonymous ones if `nodes` is empty), scaled by the DP's
-/// length; trailing idle time is a switch to no DAG.
+/// `concurrency` anonymous ones if `nodes` is empty), or `keep`'s layout of
+/// the same blocks, scaled by the DP's length; idle time is a switch to no
+/// DAG.
 pub fn plan_dp(
     active: &[ActiveSegment<'_>],
     dp_start: Instant,
     dp_end: Instant,
     plans: &mut [Vec<SwitchEntry>],
+    keep: Option<&mut KeepCpu>,
 ) {
     let dp_len = dp_end.saturating_duration_since(dp_start);
     if dp_len.is_zero() {
         return;
     }
-    // The owner of each block: its DAG, and its node slot if per node.
-    let mut owners: Vec<(u32, Option<NodeSlot>)> = Vec::new();
-    let mut densities: Vec<(usize, f64)> = Vec::new();
+    let mut threads: Vec<Block> = Vec::new();
     for segment in active {
+        let block = |owner: Owner| Block {
+            owner,
+            density: segment.rate,
+            due: segment.due,
+        };
         if segment.nodes.is_empty() {
             let slot = segment.any_node.then_some(NodeSlot {
                 node_id: switch_table::ANY_NODE,
                 job: segment.job,
             });
             for _ in 0..segment.concurrency {
-                densities.push((owners.len(), segment.rate));
-                owners.push((segment.dag_id, slot));
+                threads.push(block((segment.dag_id, slot)));
             }
         } else {
             for &node_id in segment.nodes {
-                densities.push((owners.len(), segment.rate));
-                owners.push((
+                threads.push(block((
                     segment.dag_id,
                     Some(NodeSlot {
                         node_id,
                         job: segment.job,
                     }),
-                ));
+                )));
             }
         }
     }
 
-    let blocks = wrap_blocks(&densities, plans.len());
+    let chunks = match keep {
+        Some(keep) => keep.lay_out(&threads, plans.len()),
+        None => {
+            let densities: Vec<(usize, f64)> = threads
+                .iter()
+                .map(|block| block.density)
+                .enumerate()
+                .collect();
+            wrap_blocks(&densities, plans.len())
+        }
+    };
     let at = |fraction: f64| {
         Duration::try_from_secs_f64(dp_len.as_secs_f64() * fraction)
             .ok()
             .map(|offset| dp_start + offset)
     };
-    for (plan, chunk) in plans.iter_mut().zip(blocks.iter()) {
+    for (plan, chunk) in plans.iter_mut().zip(chunks.iter()) {
         let mut used = 0.0_f64;
-        for &(owner, from, to) in chunk {
-            if let (Some(time), Some(&(dag_id, node))) = (at(from), owners.get(owner)) {
+        for &(thread, from, to) in chunk {
+            if from > used + FRACTION_EPSILON {
+                if let Some(time) = at(used) {
+                    plan.push(SwitchEntry::dag(time, None));
+                }
+            }
+            if let (Some(time), Some(block)) = (at(from), threads.get(thread)) {
+                let (dag_id, node) = block.owner;
                 plan.push(SwitchEntry {
                     at: time,
                     dag_id: Some(dag_id),
@@ -654,6 +682,7 @@ async fn run_planner_event() -> Result<(), Cow<'static, str>> {
                                 rate: template.rate,
                                 nodes: &[],
                                 any_node: false,
+                                due: false,
                             });
                         }
                         if deadline > now {
@@ -677,7 +706,7 @@ async fn run_planner_event() -> Result<(), Cow<'static, str>> {
         // Lay out the current DP and replace every CPU's plan with it.
         let end = next_event.unwrap_or(now + BOOTSTRAP_POLL);
         let mut plans: Vec<Vec<SwitchEntry>> = vec![Vec::new(); pool.len()];
-        plan_dp(&active, now, end, &mut plans);
+        plan_dp(&active, now, end, &mut plans, None);
         let mut behind = false;
         for (&cpu_id, plan) in pool.iter().zip(plans.iter()) {
             // Taken only to keep the flag fresh: every plan here is followed
@@ -781,6 +810,7 @@ mod tests {
             rate,
             nodes: &[],
             any_node: false,
+            due: false,
         }
     }
 
@@ -798,7 +828,7 @@ mod tests {
     fn single_segment_runs_then_idles() {
         let s = [seg(0, 40, 1, 1.0)];
         let dags = [dag(1, 100, &s, 0)];
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 1, false);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 1, false, None);
         assert_eq!(plans, vec![vec![e(0, Some(1)), e(40, None)]]);
     }
 
@@ -809,7 +839,7 @@ mod tests {
         let a = [seg(0, 100, 1, 0.5)];
         let b = [seg(0, 100, 1, 0.5)];
         let dags = [dag(1, 100, &a, 0), dag(2, 100, &b, 0)];
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 1, false);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 1, false, None);
         assert_eq!(plans, vec![vec![e(0, Some(1)), e(50, Some(2))]]);
     }
 
@@ -819,7 +849,7 @@ mod tests {
         // two threads at rate 0.5 each, wrapped onto CPU 0 only.
         let s = [seg(0, 20, 1, 1.0), seg(20, 40, 2, 0.5)];
         let dags = [dag(1, 100, &s, 0)];
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false, None);
         assert_eq!(
             plans,
             vec![
@@ -836,7 +866,7 @@ mod tests {
         let a = [seg(0, 100, 1, 0.6)];
         let b = [seg(0, 100, 1, 0.6)];
         let dags = [dag(1, 100, &a, 0), dag(2, 100, &b, 0)];
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false, None);
         assert_eq!(plans[0], vec![e(0, Some(1)), e(60, Some(2))]);
         assert_eq!(plans[1], vec![e(0, Some(2)), e(20, None)]);
     }
@@ -849,7 +879,7 @@ mod tests {
         let dags = [dag(1, 100, &s, 0)];
         let d = &dags[0];
         assert_eq!(d.jobs_overlapping(at_ms(100), at_ms(150)), 0..2);
-        let plans = plan_window_with(&dags, at_ms(100), at_ms(200), 2, false);
+        let plans = plan_window_with(&dags, at_ms(100), at_ms(200), 2, false, None);
         assert_eq!(plans[0], vec![e(100, Some(1)), e(150, Some(1))]);
         assert_eq!(plans[1], vec![e(100, Some(1)), e(150, None)]);
     }
@@ -943,6 +973,7 @@ mod tests {
             at_ms(0),
             at_ms(100),
             &mut plans,
+            None,
         );
         assert_eq!(plans[0], vec![e(0, Some(1)), e(60, Some(2))]);
         assert_eq!(plans[1], vec![e(0, Some(2)), e(20, None)]);
@@ -955,7 +986,7 @@ mod tests {
     fn per_node_slots_name_each_thread() {
         let s = [seg_nodes(0, 20, 1.0, &[0]), seg_nodes(20, 40, 0.5, &[1, 3])];
         let dags = [dag(1, 100, &s, 0)];
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, true);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, true, None);
         assert_eq!(
             plans,
             vec![
@@ -964,7 +995,7 @@ mod tests {
             ]
         );
         // Per DAG, the same layout names only the DAG.
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false, None);
         assert_eq!(
             plans[0],
             vec![e(0, Some(1)), e(20, Some(1)), e(40, Some(1)), e(60, None)]
@@ -979,7 +1010,7 @@ mod tests {
         let s = [seg_nodes(0, 36, 5.0 / 9.0, &[2, 3, 4])];
         let dags = [dag(1, 100, &s, 0)];
         // Window of job 1 ([100, 200)).
-        let plans = plan_window_with(&dags, at_ms(100), at_ms(200), 2, true);
+        let plans = plan_window_with(&dags, at_ms(100), at_ms(200), 2, true, None);
         let mut per_node = [Duration::ZERO; 5];
         for plan in &plans {
             for pair in plan.windows(2) {
@@ -1000,7 +1031,7 @@ mod tests {
     fn nothing_alive_means_idle() {
         let s = [seg(0, 10, 1, 1.0)];
         let dags = [dag(1, 100, &s, 1_000)];
-        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false);
+        let plans = plan_window_with(&dags, at_ms(0), at_ms(100), 2, false, None);
         assert_eq!(plans, vec![vec![e(0, None)], vec![e(0, None)]]);
     }
 

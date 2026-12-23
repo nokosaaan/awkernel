@@ -118,6 +118,39 @@ pub fn wake_cpu(cpu_id: usize) -> bool {
     SleepCpuImpl::wake_up(cpu_id)
 }
 
+/// Make the calling CPU look at the run queues once more before it sleeps
+/// (see `sleep_cpu_no_std::skip_sleep`). [`wake_cpu`] cannot do this: it
+/// ignores the calling CPU. Interrupts must be disabled. No effect on `std`.
+pub fn skip_sleep() {
+    #[cfg(not(feature = "std"))]
+    sleep_cpu_no_std::skip_sleep();
+}
+
+/// Why the calling CPU last left its sleep, if only the idle safety net
+/// ended it. Reading it clears it. Always [`NetWake::None`] on `std`.
+pub fn take_net_wake() -> NetWake {
+    #[cfg(not(feature = "std"))]
+    {
+        sleep_cpu_no_std::take_net_wake()
+    }
+    #[cfg(feature = "std")]
+    {
+        NetWake::None
+    }
+}
+
+/// What the idle safety net (the `IdleWakeup` timer) did for a sleep that
+/// just ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetWake {
+    /// Something else ended the sleep, or the CPU did not sleep.
+    None,
+    /// Nobody had asked this CPU to wake up.
+    NotRequested,
+    /// The CPU had been asked to wake up but was still asleep.
+    RequestLost,
+}
+
 /// Initialize sleep.
 /// After calling this, `sleep_cpu()` and `wake_cpu()` will be available.
 ///

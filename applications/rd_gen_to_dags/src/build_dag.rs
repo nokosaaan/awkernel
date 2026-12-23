@@ -1164,10 +1164,11 @@ async fn register_intermediate_node(
 /// which decide per DAG inside `build_dag_impl`.
 #[cfg(not(feature = "vfed"))]
 pub(super) async fn build_dag(
+    file_index: usize,
     dag_data: DagData,
     federated_assignment: Option<FederatedAssignment>,
 ) -> Result<Arc<Dag>, BuildDagError> {
-    match build_dag_impl(dag_data, federated_assignment).await {
+    match build_dag_impl(file_index, dag_data, federated_assignment).await {
         Ok(dag) => Ok(dag),
         Err((dag_id, e)) => {
             record_build_failure(dag_id, format!("{e}"));
@@ -1237,6 +1238,8 @@ async fn register_dag_nodes(
 
 #[cfg(not(feature = "vfed"))]
 async fn build_dag_impl(
+    // Only DAG-Fluid looks its plan up by it.
+    _file_index: usize,
     dag_data: DagData,
     _federated_assignment: Option<FederatedAssignment>,
 ) -> Result<Arc<Dag>, (u32, BuildDagError)> {
@@ -1368,11 +1371,19 @@ async fn build_dag_impl(
         // The same preparation the offline switch table generation runs on
         // the host (`build.rs`), so both admit the same DAGs with the same
         // segments (see `fluid_offline`).
-        let fluid = crate::fluid_offline::fluid_dag(&dag_data, crate::time_unit::convert_duration_f64)
-            .map_err(|e| {
-                log::warn!("DAG#{dag_id}: cannot prepare it for DAG-Fluid: {e:?}");
-                AdmissionError::NoFeasibleAllocation
-            })?;
+        let fluid = crate::fluid_offline::fluid_dag(
+            &dag_data,
+            crate::time_unit::convert_duration_f64,
+            &crate::FLUID_OVERHEAD,
+            crate::FLUID_SLOT_CHARGES
+                .get(_file_index)
+                .copied()
+                .unwrap_or_default(),
+        )
+        .map_err(|e| {
+            log::warn!("DAG#{dag_id}: cannot prepare it for DAG-Fluid: {e:?}");
+            AdmissionError::NoFeasibleAllocation
+        })?;
         resource::reserve_dagfluid_capacity(fluid.required)?;
 
         // Every admitted DAG, `τ_seq` included, runs under DP-Wrap
@@ -1380,7 +1391,8 @@ async fn build_dag_impl(
         // segment of rate `C/D*` without a node list (TC 2020/2022 Sect. 8).
         let sched_type = SchedulerType::DpWrap(dag_id);
         log::info!(
-            "DAG#{dag_id}: admitted (dagfluid, shared pool) required_capacity={:.3} {} -> {sched_type:?}",
+            "DAG#{dag_id}: admitted (dagfluid, {}) required_capacity={:.3} {} -> {sched_type:?}",
+            if crate::FLUID_CLUSTERS.is_empty() { "shared pool" } else { "own cluster" },
             fluid.required,
             if fluid.is_seq { "tau_seq" } else { "tau_paral" }
         );

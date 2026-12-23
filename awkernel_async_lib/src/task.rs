@@ -2421,7 +2421,17 @@ impl Ord for PriorityInfo {
 /// Wake workers up.
 pub fn wake_workers() {
     let num_cpus = awkernel_lib::cpu::num_cpu();
-    let mut num_dag_pool_tasks = NUM_DAG_POOL_TASK_IN_QUEUE.load(Ordering::Relaxed);
+    // With per-node slots, only the CPU holding a node's slot can take it, so
+    // a queued node says nothing about which CPU to wake: waking idle CPUs in
+    // turn only made them look, find nothing, and sleep again (each sleep
+    // wakes this CPU, which woke them again), all under
+    // `GLOBAL_WAKE_GET_MUTEX`. There the CPUs are woken by the slot timer,
+    // `DpWrapScheduler::wake_task` and `dp_wrap::overrun` instead.
+    let mut num_dag_pool_tasks = if crate::scheduler::dp_wrap::NODE_SLOTS {
+        0
+    } else {
+        NUM_DAG_POOL_TASK_IN_QUEUE.load(Ordering::Relaxed)
+    };
     let mut num_regular_pool_tasks = NUM_TASK_IN_QUEUE.load(Ordering::Relaxed);
 
     // The exact set of CPUs for which a clustered task is queued, read from

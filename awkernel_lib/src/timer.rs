@@ -125,18 +125,25 @@ pub enum TimerRequestId {
     /// (`awkernel_async_lib::scheduler::dp_wrap::switch_table`) and
     /// re-arms it from the callback.
     DpSwitch,
+    /// DAG-Fluid with per-node slots: the next time a waiting ready node
+    /// overruns (`awkernel_async_lib::scheduler::dp_wrap::overrun`).
+    OverrunCheck,
 }
 
-const NUM_TIMER_REQUESTS: usize = 2;
+const NUM_TIMER_REQUESTS: usize = 3;
 
 impl TimerRequestId {
-    const ALL: [TimerRequestId; NUM_TIMER_REQUESTS] =
-        [TimerRequestId::IdleWakeup, TimerRequestId::DpSwitch];
+    const ALL: [TimerRequestId; NUM_TIMER_REQUESTS] = [
+        TimerRequestId::IdleWakeup,
+        TimerRequestId::DpSwitch,
+        TimerRequestId::OverrunCheck,
+    ];
 
     const fn index(self) -> usize {
         match self {
             TimerRequestId::IdleWakeup => 0,
             TimerRequestId::DpSwitch => 1,
+            TimerRequestId::OverrunCheck => 2,
         }
     }
 }
@@ -177,7 +184,7 @@ static TIMER_REQUESTS: [Mutex<PerCpuTimerState>; NUM_MAX_CPU] =
 // so leaking them in `register_timer_callback` below is intentional and
 // permanent, not a growing leak.
 static TIMER_CALLBACKS: [Mutex<Option<&'static (dyn Fn() + Send + Sync)>>; NUM_TIMER_REQUESTS] =
-    [Mutex::new(None), Mutex::new(None)];
+    [const { Mutex::new(None) }; NUM_TIMER_REQUESTS];
 
 /// Register the callback invoked (on whichever CPU it happens to fire on)
 /// when `id`'s deadline is reached. Overwrites any previously registered
@@ -250,6 +257,14 @@ pub fn fire_counts(cpu: usize) -> (usize, usize, usize) {
         fires[TimerRequestId::IdleWakeup.index()].load(Ordering::Relaxed),
         fires[TimerRequestId::DpSwitch.index()].load(Ordering::Relaxed),
     )
+}
+
+/// How many times `cpu`'s [`TimerRequestId::OverrunCheck`] fired so far.
+pub fn overrun_check_count(cpu: usize) -> usize {
+    FIRE_COUNT
+        .get(cpu)
+        .and_then(|fires| fires.get(TimerRequestId::OverrunCheck.index()))
+        .map_or(0, |count| count.load(Ordering::Relaxed))
 }
 
 /// Arm the physical timer for `deadline`, then immediately recheck whether
@@ -441,6 +456,15 @@ mod tests {
         state.set(TimerRequestId::DpSwitch, t5);
         state.clear(TimerRequestId::DpSwitch);
         assert_eq!(state.soonest(), Some(t10));
+    }
+
+    /// `ALL`, `index()` and `NUM_TIMER_REQUESTS` must agree, or a request
+    /// is armed but never fired.
+    #[test]
+    fn test_every_timer_request_id_has_its_own_slot() {
+        for (i, id) in TimerRequestId::ALL.into_iter().enumerate() {
+            assert_eq!(id.index(), i);
+        }
     }
 
     #[test]

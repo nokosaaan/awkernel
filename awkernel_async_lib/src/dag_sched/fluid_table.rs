@@ -36,13 +36,20 @@
 //! switch changes nothing), so every CPU's list in a span still starts at the
 //! span's start. The planner already publishes one span ahead, whatever the
 //! span's length, so the runtime needs no change; only the spans get shorter.
+//!
+//! # Clusters
+//! [`join`] puts tables made for separate DAGs side by side, each on CPUs of
+//! its own, into one table: the DAGs then share no CPU, and a segment
+//! boundary of one is no DP boundary for the others. The kernel publishes
+//! such a table like any other.
 
 use super::{
     job_table::SegmentTemplate,
+    keep_cpu::KeepCpu,
     planner::{next_release_after, plan_window_with, PlanDag},
 };
 use crate::scheduler::dp_wrap::switch_table::{NodeSlot, SwitchEntry, SWITCH_TABLE_CAPACITY};
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use awkernel_lib::{
     sync::mutex::{MCSNode, Mutex},
     time::Instant,
@@ -157,6 +164,10 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+fn lcm(a: u128, b: u128) -> Option<u128> {
+    (a / gcd(a, b).max(1)).checked_mul(b)
+}
+
 fn nanos(d: Duration) -> Result<u64, TableError> {
     u64::try_from(d.as_nanos()).map_err(|_| TableError::HyperperiodOverflow)
 }
@@ -165,9 +176,30 @@ fn since(t: Instant, origin: Instant) -> Result<u64, TableError> {
     nanos(t.saturating_duration_since(origin))
 }
 
+/// Where the threads of a DP go. Either way each gets the same time in every
+/// DP, so admission and guarantee do not depend on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// McNaughton's wrap in the order of the DAGs (`dp_wrap::wrap_blocks`).
+    #[default]
+    Wrap,
+    /// Threads stay on their CPU where possible (`dag_sched::keep_cpu`).
+    KeepCpu,
+}
+
+/// [`build_with`] with the default layout.
+pub fn build(dags: &[OfflineDag], cpus: usize, per_node: bool) -> Result<BuiltTable, TableError> {
+    build_with(dags, cpus, per_node, Layout::default())
+}
+
 /// Compute the offline table of `dags` on `cpus` pool CPUs, per node if
 /// `per_node`. DAG index `i` in the table is `dags[i]`.
-pub fn build(dags: &[OfflineDag], cpus: usize, per_node: bool) -> Result<BuiltTable, TableError> {
+pub fn build_with(
+    dags: &[OfflineDag],
+    cpus: usize,
+    per_node: bool,
+    layout: Layout,
+) -> Result<BuiltTable, TableError> {
     if dags.is_empty() {
         return Err(TableError::NoDags);
     }
@@ -185,9 +217,7 @@ pub fn build(dags: &[OfflineDag], cpus: usize, per_node: bool) -> Result<BuiltTa
         if period == 0 {
             return Err(TableError::ZeroPeriod(i));
         }
-        hyperperiod = (hyperperiod / gcd(hyperperiod, period))
-            .checked_mul(period)
-            .ok_or(TableError::HyperperiodOverflow)?;
+        hyperperiod = lcm(hyperperiod, period).ok_or(TableError::HyperperiodOverflow)?;
     }
     let hyperperiod_ns = u64::try_from(hyperperiod).map_err(|_| TableError::HyperperiodOverflow)?;
     let jobs_per_hyperperiod = dags
@@ -251,9 +281,10 @@ pub fn build(dags: &[OfflineDag], cpus: usize, per_node: bool) -> Result<BuiltTa
         })
     };
 
-    let same_owner =
-        |a: &TableEntry, b: &TableEntry| a.dag == b.dag && a.node == b.node && a.job == b.job;
-
+    let mut keep = match layout {
+        Layout::Wrap => None,
+        Layout::KeepCpu => Some(KeepCpu::default()),
+    };
     let mut spans: Vec<BuiltSpan> = Vec::new();
     let mut current: Option<BuiltSpan> = None;
     for window in cuts.windows(2) {
@@ -263,7 +294,7 @@ pub fn build(dags: &[OfflineDag], cpus: usize, per_node: bool) -> Result<BuiltTa
         if we <= ws {
             continue;
         }
-        let planned = plan_window_with(&plan_dags, ws, we, cpus, per_node);
+        let planned = plan_window_with(&plan_dags, ws, we, cpus, per_node, keep.as_mut());
         let mut lists: Vec<Vec<TableEntry>> = Vec::with_capacity(cpus);
         for plan in planned.iter() {
             let mut list: Vec<TableEntry> = Vec::with_capacity(plan.len());
@@ -339,6 +370,164 @@ pub fn build(dags: &[OfflineDag], cpus: usize, per_node: bool) -> Result<BuiltTa
         per_node,
         spans,
     })
+}
+
+fn same_owner(a: &TableEntry, b: &TableEntry) -> bool {
+    a.dag == b.dag && a.node == b.node && a.job == b.job
+}
+
+/// Put `parts` side by side on `cpus` CPUs: the first part's CPUs come
+/// first, then the second's, and so on; CPUs left over belong to no DAG. The
+/// DAGs are numbered through in the same order. Each part is repeated up to
+/// the common hyperperiod, its slots unchanged.
+pub fn join(parts: &[BuiltTable], cpus: usize) -> Result<BuiltTable, TableError> {
+    let per_node = parts.first().ok_or(TableError::NoDags)?.per_node;
+    let mut hyperperiod: u128 = 1;
+    let mut needed: usize = 0;
+    let mut dags: usize = 0;
+    for part in parts {
+        hyperperiod = lcm(hyperperiod, u128::from(part.hyperperiod_ns))
+            .ok_or(TableError::HyperperiodOverflow)?;
+        needed = needed.saturating_add(part.cpus);
+        dags = dags.saturating_add(part.jobs_per_hyperperiod.len());
+    }
+    if needed > cpus {
+        return Err(TableError::NoCpus);
+    }
+    if dags >= usize::from(NO_DAG) {
+        return Err(TableError::TooManyDags(dags));
+    }
+    let hyperperiod_ns = u64::try_from(hyperperiod).map_err(|_| TableError::HyperperiodOverflow)?;
+
+    let mut jobs_per_hyperperiod: Vec<u32> = Vec::with_capacity(dags);
+    let mut lists: Vec<Vec<TableEntry>> = Vec::with_capacity(cpus);
+    for part in parts {
+        let first_dag =
+            u16::try_from(jobs_per_hyperperiod.len()).map_err(|_| TableError::TooManyDags(dags))?;
+        let repeats = u32::try_from(hyperperiod_ns / part.hyperperiod_ns.max(1))
+            .map_err(|_| TableError::HyperperiodOverflow)?;
+        for cpu in 0..part.cpus {
+            let once: Vec<TableEntry> = part
+                .spans
+                .iter()
+                .filter_map(|span| span.cpus.get(cpu))
+                .flatten()
+                .copied()
+                .collect();
+            let entries = once.len().saturating_mul(repeats as usize);
+            if entries > MAX_ENTRIES_PER_CPU {
+                let cpu = lists.len();
+                return Err(TableError::TooManyEntries { cpu, entries });
+            }
+            let mut list: Vec<TableEntry> = Vec::with_capacity(entries);
+            for repeat in 0..repeats {
+                for entry in &once {
+                    let mut entry = *entry;
+                    // Below the common hyperperiod, which fits.
+                    entry.at_ns += part.hyperperiod_ns * u64::from(repeat);
+                    if entry.dag != NO_DAG {
+                        if entry.node != NO_NODE {
+                            let jobs = part
+                                .jobs_per_hyperperiod
+                                .get(usize::from(entry.dag))
+                                .ok_or(TableError::JobOutOfRange)?;
+                            entry.job = jobs
+                                .checked_mul(repeat)
+                                .and_then(|passed| entry.job.checked_add_unsigned(passed))
+                                .ok_or(TableError::JobOutOfRange)?;
+                        }
+                        entry.dag += first_dag; // below `dags`, checked above
+                    }
+                    list.push(entry);
+                }
+            }
+            list.dedup_by(|later, earlier| same_owner(earlier, later));
+            lists.push(list);
+        }
+        for jobs in &part.jobs_per_hyperperiod {
+            jobs_per_hyperperiod.push(
+                jobs.checked_mul(repeats)
+                    .ok_or(TableError::HyperperiodOverflow)?,
+            );
+        }
+    }
+    let nobody = TableEntry {
+        at_ns: 0,
+        dag: NO_DAG,
+        node: NO_NODE,
+        job: 0,
+    };
+    lists.resize(cpus, vec![nobody]);
+
+    Ok(BuiltTable {
+        cpus,
+        hyperperiod_ns,
+        jobs_per_hyperperiod,
+        per_node,
+        spans: split_to_capacity(0, lists, SWITCH_TABLE_CAPACITY),
+    })
+}
+
+impl BuiltTable {
+    /// How many slots one thread of each segment of `dags` (what [`build`]
+    /// got) starts in one job, at most: `result[dag][segment]`. A CPU that
+    /// goes on with the same owner starts no new slot. With per-DAG slots a
+    /// segment's threads share its slots, so their number is divided by the
+    /// segment's thread count (rounded up).
+    ///
+    /// Used to charge the cost of starting a slot (`rd_gen_to_dags`'s
+    /// `fluid_offline`).
+    pub fn slots_per_segment(&self, dags: &[OfflineDag]) -> Vec<Vec<u32>> {
+        // (dag, job, segment, node) -> slots started.
+        let mut started: BTreeMap<(usize, i64, usize, u32), u32> = BTreeMap::new();
+        for cpu in 0..self.cpus {
+            let mut owner = None;
+            for entry in self
+                .spans
+                .iter()
+                .filter_map(|span| span.cpus.get(cpu))
+                .flatten()
+            {
+                let this = (entry.dag, entry.node, entry.job);
+                if owner.replace(this) == Some(this) {
+                    continue;
+                }
+                let index = usize::from(entry.dag);
+                let Some(dag) = dags.get(index) else {
+                    continue; // NO_DAG
+                };
+                let period = dag.period.as_nanos().max(1);
+                let at = u128::from(entry.at_ns);
+                // A per-DAG slot carries no job: take the newest one.
+                let (job, offset) = if entry.node == NO_NODE {
+                    ((at / period) as i64, at % period)
+                } else {
+                    let release = i128::from(entry.job).saturating_mul(period as i128);
+                    let offset = (at as i128).saturating_sub(release).max(0);
+                    (i64::from(entry.job), offset as u128)
+                };
+                let segment = dag
+                    .segments
+                    .partition_point(|segment| segment.offset.as_nanos() <= offset)
+                    .saturating_sub(1);
+                *started
+                    .entry((index, job, segment, entry.node))
+                    .or_default() += 1;
+            }
+        }
+
+        let mut slots: Vec<Vec<u32>> = dags.iter().map(|dag| vec![0; dag.segments.len()]).collect();
+        for (&(dag, _, segment, node), &count) in &started {
+            let threads = match dags.get(dag).and_then(|dag| dag.segments.get(segment)) {
+                Some(segment) if node == NO_NODE => segment.concurrency.max(1),
+                _ => 1,
+            };
+            if let Some(most) = slots.get_mut(dag).and_then(|dag| dag.get_mut(segment)) {
+                *most = (*most).max(count.div_ceil(threads));
+            }
+        }
+        slots
+    }
 }
 
 /// Cut one window, starting at `start_ns` with every CPU's (folded) list
@@ -615,6 +804,123 @@ mod tests {
         let b_time = time_of(&t, |e| e.dag == 1)[0];
         assert!((a_time as i64 - 60_000_000).abs() < 10, "{a_time}");
         assert!((b_time as i64 - 60_000_000).abs() < 10, "{b_time}");
+    }
+
+    #[test]
+    fn keep_cpu_gives_the_same_times_with_fewer_switches() {
+        let a = OfflineDag {
+            period: ms(20),
+            virtual_deadline: ms(20),
+            segments: alloc::vec![
+                seg(0, 6, 0.8, &[0, 1]),
+                seg(6, 5, 0.7, &[1, 2]),
+                seg(11, 9, 0.6, &[1, 3]),
+            ],
+        };
+        let b = OfflineDag {
+            period: ms(15),
+            virtual_deadline: ms(15),
+            segments: alloc::vec![seg(0, 7, 0.9, &[0]), seg(7, 8, 0.5, &[0, 1])],
+        };
+        let c = OfflineDag {
+            period: ms(30),
+            virtual_deadline: ms(30),
+            segments: alloc::vec![seg(0, 30, 0.6, &[])],
+        };
+        let dags = [a, b, c];
+        for per_node in [true, false] {
+            let wrap = build(&dags, 4, per_node).unwrap();
+            let keep = build_with(&dags, 4, per_node, Layout::KeepCpu).unwrap();
+            let owners: Vec<TableEntry> = wrap
+                .spans
+                .iter()
+                .flat_map(|s| s.cpus.iter().flatten().copied())
+                .collect();
+            for o in owners.iter().filter(|o| o.dag != NO_DAG) {
+                let time = |t: &BuiltTable| -> i64 {
+                    time_of(t, |e| (e.dag, e.node, e.job) == (o.dag, o.node, o.job))
+                        .iter()
+                        .sum::<u64>() as i64
+                };
+                assert!((time(&wrap) - time(&keep)).abs() < 100, "{o:?}");
+            }
+            let entries = |t: &BuiltTable| -> usize {
+                t.spans.iter().flat_map(|s| &s.cpus).map(Vec::len).sum()
+            };
+            assert!(entries(&keep) < entries(&wrap));
+        }
+    }
+
+    /// Each CPU's slots over the hyperperiod, without the copies at span
+    /// starts.
+    fn slots_of(table: &BuiltTable, cpu: usize) -> Vec<TableEntry> {
+        let mut list: Vec<TableEntry> = table
+            .spans
+            .iter()
+            .flat_map(|s| s.cpus[cpu].iter().copied())
+            .collect();
+        list.dedup_by(|later, earlier| same_owner(earlier, later));
+        list
+    }
+
+    #[test]
+    fn joined_tables_run_side_by_side_unchanged() {
+        // Many short segments, so that the joined table needs several spans.
+        let nodes = [[0, 1], [2, 3]];
+        let a = OfflineDag {
+            period: ms(100),
+            virtual_deadline: ms(100),
+            segments: (0..100)
+                .map(|j| seg(j, 1, 0.6, &nodes[j as usize % 2]))
+                .collect(),
+        };
+        let b = OfflineDag {
+            period: ms(150),
+            virtual_deadline: ms(150),
+            segments: alloc::vec![seg(0, 150, 0.5, &[])],
+        };
+        for per_node in [true, false] {
+            let parts = [
+                build(core::slice::from_ref(&a), 2, per_node).unwrap(),
+                build(core::slice::from_ref(&b), 1, per_node).unwrap(),
+            ];
+            let t = join(&parts, 4).unwrap();
+            assert_eq!((t.cpus, t.hyperperiod_ns), (4, 300_000_000));
+            assert_eq!(t.jobs_per_hyperperiod, [3, 2]);
+            assert!(t.spans.len() > 1);
+            for span in &t.spans {
+                for list in &span.cpus {
+                    assert_eq!(list.first().map(|e| e.at_ns), Some(span.start_ns));
+                    assert!(list.len() <= SWITCH_TABLE_CAPACITY);
+                    assert!(list.windows(2).all(|w| w[0].at_ns < w[1].at_ns));
+                }
+            }
+            // The same as each DAG alone, planned over the longer time.
+            for (cpu, dag, part, part_cpu) in [(0, 0, 0, 0), (1, 0, 0, 1), (2, 1, 1, 0)] {
+                let (h, jobs) = (
+                    parts[part].hyperperiod_ns,
+                    parts[part].jobs_per_hyperperiod[0] as i32,
+                );
+                let mut want = Vec::new();
+                for repeat in 0..t.hyperperiod_ns / h {
+                    for mut e in slots_of(&parts[part], part_cpu) {
+                        e.at_ns += repeat * h;
+                        if e.dag != NO_DAG {
+                            e.dag = dag;
+                            if e.node != NO_NODE {
+                                e.job += repeat as i32 * jobs;
+                            }
+                        }
+                        want.push(e);
+                    }
+                }
+                want.dedup_by(|later, earlier| same_owner(earlier, later));
+                assert_eq!(slots_of(&t, cpu), want);
+            }
+            assert!(slots_of(&t, 3).iter().all(|e| e.dag == NO_DAG));
+            assert_eq!(join(&parts, 2), Err(TableError::NoCpus));
+        }
+        assert_eq!(join(&[], 2), Err(TableError::NoDags));
     }
 
     #[test]

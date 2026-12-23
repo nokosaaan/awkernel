@@ -133,7 +133,8 @@ pub struct Segment {
 }
 
 /// Per-node `start`/`finish` in the papers' "infinite processors" model
-/// (every node starts the instant its last predecessor finishes), `None`
+/// (every node starts the instant its last predecessor finishes, or
+/// [`DagGraph::edge_delay`] later if the graph has one), `None`
 /// for a node on or behind a cycle, plus the sorted, deduplicated timeline
 /// of every distinct start/finish instant. Shared by [`decompose_segments`]
 /// and [`segment_completion_gates`] so both derive their outputs from the
@@ -149,7 +150,7 @@ fn segment_timeline(graph: &DagGraph) -> (Vec<Option<(u64, u64)>>, Vec<u64>) {
         let finish = start[v] + graph.wcet(v);
         timing[v] = Some((start[v], finish));
         for &w in graph.successors(v) {
-            start[w] = start[w].max(finish);
+            start[w] = start[w].max(finish + graph.edge_delay());
             remaining[w] -= 1;
             if remaining[w] == 0 {
                 queue.push_back(w);
@@ -192,14 +193,33 @@ pub fn decompose_segments(graph: &DagGraph) -> Vec<Segment> {
         .windows(2)
         .filter_map(|w| {
             let concurrency = active_at(&timing, w[0]);
-            // No node active: cannot happen for a connected DAG, skipped
-            // harmlessly if it does.
+            // No node active: only while every running node waits for an
+            // edge delay (see [`segment_gaps`]); skipped.
             (concurrency > 0).then(|| Segment {
                 duration: w[1] - w[0],
                 concurrency: concurrency as u32,
             })
         })
         .collect()
+}
+
+/// For each segment [`decompose_segments`] produces (same order), how long
+/// no node is active right before it: the windows that function skips.
+/// Nonzero only with an edge delay ([`DagGraph::with_edge_delay`]). A gap
+/// needs no capacity, but its time passes, so it must be taken off `D*_i`
+/// and added to the later segments' release offsets.
+pub fn segment_gaps(graph: &DagGraph) -> Vec<u64> {
+    let (timing, events) = segment_timeline(graph);
+    let mut gaps = Vec::new();
+    let mut gap = 0;
+    for w in events.windows(2) {
+        if active_at(&timing, w[0]) == 0 {
+            gap += w[1] - w[0];
+        } else {
+            gaps.push(core::mem::take(&mut gap));
+        }
+    }
+    gaps
 }
 
 /// For each segment [`decompose_segments`] produces (same order, same
@@ -513,17 +533,34 @@ pub fn required_capacity(
     }
     let d_star = virtual_deadline(period, deadline, critical_path);
 
-    let rate = if volume <= d_star {
-        volume as f64 / d_star as f64
+    if volume <= d_star {
+        Some(concurrent_jobs(d_star, period) * (volume as f64 / d_star as f64))
     } else {
-        let (c_heavy, d_heavy) = heavy_capacity_and_deadline(segments, volume, d_star)?;
-        c_heavy / d_heavy
-    };
+        parallel_capacity(volume, period, d_star, 0, segments)
+    }
+}
 
+/// [`required_capacity`] of a task that is decomposed into `segments`
+/// (`tau_paral`), when `gaps` of its `D*_i` pass without any thread running
+/// ([`segment_gaps`]): Algorithm 1 then distributes the work over the
+/// remaining `D*_i - gaps`. `None` if that leaves no feasible schedule.
+pub fn parallel_capacity(
+    volume: u64,
+    period: u64,
+    d_star: u64,
+    gaps: u64,
+    segments: &[Segment],
+) -> Option<f64> {
+    let (c_heavy, d_heavy) =
+        heavy_capacity_and_deadline(segments, volume, d_star.checked_sub(gaps)?)?;
+    Some(concurrent_jobs(d_star, period) * (c_heavy / d_heavy))
+}
+
+/// `ceil(D*_i/T_i)`: how many jobs of a task can be active at once.
+pub fn concurrent_jobs(d_star: u64, period: u64) -> f64 {
     // Exact integer ceiling division (`f64::ceil` needs `std`/`libm`,
     // unavailable in this crate's actual `no_std` kernel build).
-    let concurrent_jobs = d_star.div_ceil(period) as f64;
-    Some(concurrent_jobs * rate)
+    d_star.div_ceil(period) as f64
 }
 
 /// A whole task set of `(volume, period, critical_path, deadline,

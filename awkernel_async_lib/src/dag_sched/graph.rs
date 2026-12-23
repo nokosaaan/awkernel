@@ -16,6 +16,7 @@ pub struct DagGraph {
     wcet: Vec<u64>,
     successors: Vec<Vec<usize>>,
     in_degree: Vec<usize>,
+    edge_delay: u64,
 }
 
 impl DagGraph {
@@ -37,7 +38,32 @@ impl DagGraph {
             wcet,
             successors,
             in_degree,
+            edge_delay: 0,
         })
+    }
+
+    /// The same graph with `f` applied to every WCET; `None` if `f` returns
+    /// `None` for one.
+    pub fn map_wcet(self, f: impl FnMut(u64) -> Option<u64>) -> Option<Self> {
+        Some(Self {
+            wcet: self.wcet.into_iter().map(f).collect::<Option<_>>()?,
+            ..self
+        })
+    }
+
+    /// The same graph where a node can start only `delay` after its last
+    /// predecessor finished (same time unit as the WCETs). Used only by
+    /// DAG-Fluid's segment decomposition (`policy::dag_fluid`); 0 by default.
+    pub fn with_edge_delay(self, delay: u64) -> Self {
+        Self {
+            edge_delay: delay,
+            ..self
+        }
+    }
+
+    /// See [`Self::with_edge_delay`].
+    pub fn edge_delay(&self) -> u64 {
+        self.edge_delay
     }
 
     pub fn len(&self) -> usize {

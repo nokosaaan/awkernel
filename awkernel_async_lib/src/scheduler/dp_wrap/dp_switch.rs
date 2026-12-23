@@ -152,6 +152,9 @@ fn service_switch_table(cpu_id: usize, now: Instant) -> bool {
     // callback again right here, and that later entry must win.
     let need_preemption = result.due.is_some_and(|due| {
         let (old, action) = apply_due(cpu_id, due.dag_id, due.node);
+        if NODE_SLOTS && old.is_none() && due.dag_id.is_some() {
+            super::overrun::pass_on();
+        }
         let path = match action {
             SwitchAction::Preempt => measure::PREEMPT,
             SwitchAction::PickUpWhenIdle => measure::IDLE,
@@ -166,6 +169,12 @@ fn service_switch_table(cpu_id: usize, now: Instant) -> bool {
     });
     if let Some(next) = result.next_at {
         timer::request_at(TimerRequestId::DpSwitch, next);
+    }
+    if NODE_SLOTS && result.due.is_some() && get_current_task(cpu_id).is_none() {
+        // Idle: the run loop must look at the new slot (a no-DAG one too:
+        // overrun nodes run there). It may be past its last look and about
+        // to halt, and nobody else wakes it for a slot that has started.
+        awkernel_lib::cpu::skip_sleep();
     }
     need_preemption
 }
@@ -182,9 +191,10 @@ fn on_dp_switch() {
     }
 }
 
-/// Register [`on_dp_switch`] as the `DpSwitch` timer callback. Call once at
-/// boot, before any plan is published.
+/// Register [`on_dp_switch`] as the `DpSwitch` timer callback (and the one
+/// of [`super::overrun`]). Call once at boot, before any plan is published.
 pub fn install() {
+    super::overrun::install();
     timer::register_timer_callback(TimerRequestId::DpSwitch, Box::new(on_dp_switch));
 }
 

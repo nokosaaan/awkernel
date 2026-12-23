@@ -338,6 +338,24 @@ fn snapshot_timer_counts(to: &[[AtomicUsize; 3]; NUM_MAX_CPU]) {
     }
 }
 
+/// Per CPU: `dp_wrap::net_pickups` (2 values) and
+/// `awkernel_lib::timer::overrun_check_count` at `start()` / `stop()`, for
+/// `TRACE_NET`.
+static NET_AT_START: [[AtomicUsize; 3]; NUM_MAX_CPU] =
+    array![_ => [const { AtomicUsize::new(0) }; 3]; NUM_MAX_CPU];
+static NET_AT_STOP: [[AtomicUsize; 3]; NUM_MAX_CPU] =
+    array![_ => [const { AtomicUsize::new(0) }; 3]; NUM_MAX_CPU];
+
+fn snapshot_net_counts(to: &[[AtomicUsize; 3]; NUM_MAX_CPU]) {
+    for (cpu_id, slot) in to.iter().enumerate().take(awkernel_lib::cpu::num_cpu()) {
+        let (missed, lost) = crate::scheduler::dp_wrap::net_pickups(cpu_id);
+        let checks = awkernel_lib::timer::overrun_check_count(cpu_id);
+        for (dst, v) in slot.iter().zip([missed, lost, checks]) {
+            dst.store(v, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Allocate buffers (first call only), reset indices, take the start
 /// calibration point, and enable recording.
 pub fn start() {
@@ -411,6 +429,7 @@ pub fn start() {
     // Buffers must be visible before any CPU starts recording.
     awkernel_lib::busy_work::record_rates(true);
     snapshot_timer_counts(&TIMER_AT_START);
+    snapshot_net_counts(&NET_AT_START);
     ENABLED.store(true, Ordering::Release);
 }
 
@@ -421,6 +440,7 @@ pub fn stop() {
     }
     awkernel_lib::busy_work::record_rates(false);
     snapshot_timer_counts(&TIMER_AT_STOP);
+    snapshot_net_counts(&NET_AT_STOP);
 
     CAL_END_TSC.store(awkernel_lib::delay::cpu_counter(), Ordering::Relaxed);
     CAL_END_US.store(awkernel_lib::delay::uptime(), Ordering::Relaxed);
@@ -751,6 +771,27 @@ pub fn dump_to_console() {
             d(1),
             d(2)
         ));
+    }
+
+    // TRACE_NET,<cpu>,<not requested>,<request lost>,<OverrunCheck fires>
+    // The first two: DAG-Fluid nodes this CPU took only because the idle
+    // safety net woke it (`dp_wrap::NET_PICKUPS`). Near 0 means the wake-up
+    // paths do not depend on the net.
+    for (cpu_id, (start, stop)) in NET_AT_START
+        .iter()
+        .zip(&NET_AT_STOP)
+        .enumerate()
+        .take(awkernel_lib::cpu::num_cpu())
+    {
+        let mut line = format!("TRACE_NET,{cpu_id}");
+        for (a, b) in start.iter().zip(stop) {
+            let count = b
+                .load(Ordering::Relaxed)
+                .wrapping_sub(a.load(Ordering::Relaxed));
+            line.push_str(&format!(",{count}"));
+        }
+        line.push_str("\r\n");
+        console::print(&line);
     }
 
     console::print("TRACE_END\r\n");

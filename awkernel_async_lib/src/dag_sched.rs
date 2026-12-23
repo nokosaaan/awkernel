@@ -33,6 +33,7 @@ pub mod event_driven;
 pub mod fluid_table;
 pub mod graph;
 pub mod job_table;
+pub mod keep_cpu;
 pub mod metrics;
 pub mod node_table;
 pub mod partition;

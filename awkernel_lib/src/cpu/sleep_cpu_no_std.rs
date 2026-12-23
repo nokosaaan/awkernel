@@ -1,4 +1,4 @@
-use super::{SleepCpu, NUM_MAX_CPU};
+use super::{NetWake, SleepCpu, NUM_MAX_CPU};
 use array_macro::array;
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -29,6 +29,80 @@ static IDLE_POLL: [AtomicBool; NUM_MAX_CPU] = array![_ => AtomicBool::new(false)
 /// CPU leaves its idle loop when this changes, as `hlt` returns on any
 /// interrupt.
 static IRQ_EPOCH: [AtomicU64; NUM_MAX_CPU] = array![_ => AtomicU64::new(0); NUM_MAX_CPU];
+
+/// Per-CPU: the sleep tag [`TimerRequestId::IdleWakeup`] found when it fired
+/// during the current sleep, or [`NET_NOT_FIRED`]. Used only by the CPU
+/// itself.
+///
+/// [`TimerRequestId::IdleWakeup`]: crate::timer::TimerRequestId::IdleWakeup
+static NET_FIRED: [AtomicU32; NUM_MAX_CPU] =
+    array![_ => AtomicU32::new(NET_NOT_FIRED); NUM_MAX_CPU];
+const NET_NOT_FIRED: u32 = u32::MAX;
+
+/// Per-CPU: a [`NetWake`] for the last sleep. Used only by the CPU itself.
+static NET_WAKE: [AtomicU32; NUM_MAX_CPU] =
+    array![_ => AtomicU32::new(NetWake::None as u32); NUM_MAX_CPU];
+
+/// What the safety net did for a sleep that ended with the tag at
+/// `tag_at_end`, given the tag it found when it fired.
+fn classify_net_wake(tag_at_fire: u32, tag_at_end: u32) -> NetWake {
+    if tag_at_fire == SleepTag::Waking as u32 {
+        NetWake::RequestLost
+    } else if tag_at_fire == SleepTag::Waiting as u32 && tag_at_end == SleepTag::Waiting as u32 {
+        NetWake::NotRequested
+    } else {
+        NetWake::None
+    }
+}
+
+/// See [`super::take_net_wake`].
+pub fn take_net_wake() -> NetWake {
+    let cpu_id = super::cpu_id();
+    match NET_WAKE[cpu_id].swap(NetWake::None as u32, Ordering::Relaxed) {
+        x if x == NetWake::None as u32 => NetWake::None,
+        // Somebody asked for this CPU since it woke up: it would have looked
+        // at the queues without the net, too.
+        _ if CPU_SLEEP_TAG[cpu_id].load(Ordering::Relaxed) == SleepTag::Continue as u32 => {
+            NetWake::None
+        }
+        x if x == NetWake::RequestLost as u32 => NetWake::RequestLost,
+        _ => NetWake::NotRequested,
+    }
+}
+
+/// Make the calling CPU's current or next [`SleepCpu::sleep`] return at
+/// once, so its run loop looks at the queues again. For interrupt handlers
+/// that change what an idle CPU may run: an interrupt that arrives between
+/// the run loop's last look and `hlt` would otherwise leave nothing behind,
+/// and the CPU would halt.
+///
+/// If the CPU is already past `sleep`'s last check of the tag, only the
+/// next interrupt ends the `hlt`, so the safety-net timer is armed here
+/// (not every interrupt path ends in [`reset_wakeup_timer`]).
+///
+/// Interrupts must be disabled, or be an interrupt handler's.
+pub fn skip_sleep() {
+    let cpu_id = super::cpu_id();
+    let Some(tag) = CPU_SLEEP_TAG.get(cpu_id) else {
+        return;
+    };
+    let mark = |from: SleepTag, to: SleepTag| {
+        tag.compare_exchange(from as u32, to as u32, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    };
+    // Only this CPU moves the tag between `Active` and `Waiting`, and it is
+    // here now. If both fail, a wake-up is already pending.
+    if mark(SleepTag::Active, SleepTag::Continue) {
+        return;
+    }
+    mark(SleepTag::Waiting, SleepTag::Waking);
+    if !idle_poll(cpu_id) && tag.load(Ordering::Relaxed) == SleepTag::Waking as u32 {
+        crate::timer::request_at(
+            crate::timer::TimerRequestId::IdleWakeup,
+            crate::time::Instant::now() + wakeup_interval(),
+        );
+    }
+}
 
 /// Make `cpu_id` idle by polling (`true`) or by `hlt` (`false`, the default).
 ///
@@ -114,6 +188,9 @@ impl SleepCpu for SleepCpuNoStd {
 
         let cpu_id = super::cpu_id();
 
+        NET_WAKE[cpu_id].store(NetWake::None as u32, Ordering::Relaxed);
+        NET_FIRED[cpu_id].store(NET_NOT_FIRED, Ordering::Relaxed);
+
         // if wake-up already pending, consume and return
         if CPU_SLEEP_TAG[cpu_id].load(Ordering::Relaxed) == SleepTag::Continue as u32 {
             CPU_SLEEP_TAG[cpu_id].store(SleepTag::Active as u32, Ordering::Release);
@@ -190,7 +267,9 @@ impl SleepCpu for SleepCpuNoStd {
         //   To notify it again, Awkernel setup a timer by `reset_wakeup_timer()` in interrupt handlers.
 
         // returned by IPI: set back to idle
-        CPU_SLEEP_TAG[cpu_id].store(SleepTag::Active as u32, Ordering::Release);
+        let tag = CPU_SLEEP_TAG[cpu_id].swap(SleepTag::Active as u32, Ordering::AcqRel);
+        let net = classify_net_wake(NET_FIRED[cpu_id].load(Ordering::Relaxed), tag);
+        NET_WAKE[cpu_id].store(net as u32, Ordering::Relaxed);
     }
 
     fn wake_up(cpu_id: usize) -> bool {
@@ -313,6 +392,7 @@ pub(super) unsafe fn init() {
             }
             let state = CPU_SLEEP_TAG[cpu_id].load(Ordering::Relaxed);
             if state == SleepTag::Waiting as u32 || state == SleepTag::Waking as u32 {
+                NET_FIRED[cpu_id].store(state, Ordering::Relaxed);
                 crate::timer::request_at(
                     crate::timer::TimerRequestId::IdleWakeup,
                     crate::time::Instant::now() + wakeup_interval(),

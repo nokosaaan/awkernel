@@ -376,6 +376,9 @@ pub(crate) fn clustered_queued_cpu_mask() -> CpuSet {
 pub(crate) fn get_next_task() -> Option<Arc<Task>> {
     let task = take_next_task();
 
+    // `take_next_task` has released the locks (see `dp_wrap::overrun`).
+    dp_wrap::overrun::arm_deferred();
+
     // `run_main` takes the task when it looks for its next task (route
     // `queue` of the scheduling path).
     #[cfg(feature = "perf_report")]

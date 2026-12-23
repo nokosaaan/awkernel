@@ -457,10 +457,26 @@ MEASURE_FEATURE = "perf_timeline"
 DEFAULT_PERF_DELAY_SECS = 2
 DEFAULT_PERF_SECS = 10
 
+# Run-time costs the DAG-Fluid switch table leaves room for, in microseconds
+# (see fluid_offline::Overhead): argument name -> build.rs variable.
+FLUID_OVERHEAD_ENV = {
+    "fluid_edge_us": "RD_GEN_FLUID_EDGE_US",
+    "fluid_node_us": "RD_GEN_FLUID_NODE_US",
+    "fluid_slot_us": "RD_GEN_FLUID_SLOT_US",
+}
+# Where the threads go inside each deadline partition (build.rs):
+# wrap = DP-Wrap in a fixed order, keep_cpu = stay on the same CPU.
+FLUID_LAYOUT_ENV = "RD_GEN_FLUID_LAYOUT"
+FLUID_LAYOUTS = ("wrap", "keep_cpu")
+# none = all DAGs share the pool, per_dag = each DAG gets CPUs of its own.
+FLUID_CLUSTERS_ENV = "RD_GEN_FLUID_CLUSTERS"
+FLUID_CLUSTERS = ("none", "per_dag")
+
 
 def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_disable=True, fix_freq=True,
               fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False, idle_poll=False,
-              perf_delay_secs=DEFAULT_PERF_DELAY_SECS, perf_secs=DEFAULT_PERF_SECS):
+              perf_delay_secs=DEFAULT_PERF_DELAY_SECS, perf_secs=DEFAULT_PERF_SECS, fluid_overhead=None,
+              fluid_layout=None, fluid_clusters=None):
     make_args = ["make", "x86_64", "RELEASE=1"]
     features = [MEASURE_FEATURE]
     algo_feature = ALGO_FEATURES[algorithm]
@@ -498,6 +514,19 @@ def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_dis
         # Never let a value from the caller's shell leak into a build that
         # did not ask for one.
         env.pop("RD_GEN_FLUID_POOL_CPUS", None)
+    for name, variable in FLUID_OVERHEAD_ENV.items():
+        env.pop(variable, None)
+        if fluid_overhead is not None:
+            env[variable] = str(fluid_overhead[name])
+            env_desc += f" {variable}={fluid_overhead[name]}"
+    env.pop(FLUID_LAYOUT_ENV, None)
+    if fluid_layout is not None:
+        env[FLUID_LAYOUT_ENV] = fluid_layout
+        env_desc += f" {FLUID_LAYOUT_ENV}={fluid_layout}"
+    env.pop(FLUID_CLUSTERS_ENV, None)
+    if fluid_clusters is not None:
+        env[FLUID_CLUSTERS_ENV] = fluid_clusters
+        env_desc += f" {FLUID_CLUSTERS_ENV}={fluid_clusters}"
     print(f"[build] {env_desc} {' '.join(make_args)}")
     if dry_run:
         return
@@ -655,10 +684,17 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
           f"exec_mode={args.exec_mode}, timer={'one-shot' if args.one_shot_timer else 'periodic'}, idle={'poll' if args.idle_poll else 'hlt'}) ---")
 
     fluid_pool_cpus = resolve_fluid_pool_cpus(args, algorithm, trial_record)
+    fluid_overhead = (
+        {name: getattr(args, name) for name in FLUID_OVERHEAD_ENV}
+        if algorithm in FLUID_TABLE_ALGORITHMS else None
+    )
+    fluid_layout = args.fluid_layout if algorithm in FLUID_TABLE_ALGORITHMS else None
+    fluid_clusters = args.fluid_clusters if algorithm in FLUID_TABLE_ALGORITHMS else None
     run_build(
         args.awkernel_dir, args.staging_dir, args.dry_run, algorithm, args.smt_disable, args.fix_freq,
         fluid_pool_cpus, args.exec_mode, args.one_shot_timer, args.idle_poll,
-        args.perf_delay_secs, args.perf_secs,
+        args.perf_delay_secs, args.perf_secs, fluid_overhead, fluid_layout,
+        fluid_clusters,
     )
 
     log_path = args.log_dir / f"{args.log_prefix}{batch_id}_{algorithm}.log"
@@ -694,6 +730,10 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
         # DAG-Fluid pool CPUs only; every other algorithm halts regardless.
         "idle_mode": "poll" if args.idle_poll and algorithm.startswith("dagfluid") else "hlt",
         "fluid_pool_cpus": fluid_pool_cpus,
+        # None: this algorithm has no build-time table.
+        "fluid_overhead_us": fluid_overhead,
+        "fluid_layout": fluid_layout,
+        "fluid_clusters": fluid_clusters,
         "perf_delay_secs": args.perf_delay_secs,
         "perf_secs": args.perf_secs,
         **selection_info,
@@ -857,6 +897,24 @@ def parse_args():
                          "--trials-jsonl record's real_cores; required in single-DAG mode. A "
                          "value that differs from the target's actual pool makes the kernel "
                          "run no DAG")
+    for term, what in (
+        ("edge", "from a node's end until its successors are ready (DAGs planned in segments only)"),
+        ("node", "per node and job: CPU time beyond its execution time, plus handing the CPU over to it"),
+        ("slot", "per slot: from its scheduled start until its node runs"),
+    ):
+        p.add_argument(f"--fluid-{term}-us", type=float, default=0.0, metavar="US",
+                       help=f"dagfluid/dagfluid_node only: microseconds the build-time switch table leaves "
+                            f"room for, {what} (RD_GEN_FLUID_{term.upper()}_US; default: 0). Give trials "
+                            f"with an overhead their own --log-dir")
+    p.add_argument("--fluid-layout", choices=FLUID_LAYOUTS, default="wrap",
+                   help="dagfluid/dagfluid_node only: where the build-time switch table puts the threads of "
+                        "each deadline partition. wrap: DP-Wrap in a fixed order; keep_cpu: a thread stays on "
+                        "its CPU where possible, for fewer switches (same admission test). Give keep_cpu "
+                        "trials their own --log-dir")
+    p.add_argument("--fluid-clusters", choices=FLUID_CLUSTERS, default="none",
+                   help="dagfluid/dagfluid_node only: per_dag gives each DAG CPUs of its own and runs DAG-Fluid "
+                        "inside them; if they do not fit into the pool, the DAGs share it as with none (the build "
+                        "and the kernel log say which). Give per_dag trials their own --log-dir")
     p.add_argument("--no-smt-disable", action="store_true",
                     help="build without the kernel's smt_disable feature, i.e. leave HT sibling "
                          "APs woken (default: smt_disable is on -- the target's BIOS has no HT "
@@ -905,6 +963,15 @@ def parse_args():
         p.error("--algorithms: must list at least one algorithm")
     if args.fluid_pool_cpus is not None and args.fluid_pool_cpus < 1:
         p.error("--fluid-pool-cpus: must be at least 1")
+    overheads = [getattr(args, name) for name in FLUID_OVERHEAD_ENV]
+    if not all(0 <= us <= 1_000_000 for us in overheads):
+        p.error("--fluid-edge-us/--fluid-node-us/--fluid-slot-us: must be 0 to 1000000")
+    if any(overheads) and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms):
+        p.error("--fluid-*-us need --algorithms dagfluid and/or dagfluid_node")
+    if args.fluid_layout != "wrap" and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms):
+        p.error("--fluid-layout needs --algorithms dagfluid and/or dagfluid_node")
+    if args.fluid_clusters != "none" and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms):
+        p.error("--fluid-clusters needs --algorithms dagfluid and/or dagfluid_node")
     if (args.trials_jsonl is None and args.fluid_pool_cpus is None
             and FLUID_TABLE_ALGORITHMS.intersection(args.algorithms)):
         p.error("--algorithms dagfluid/dagfluid_node without --trials-jsonl needs --fluid-pool-cpus")
