@@ -468,7 +468,7 @@ impl Dag {
             .ok_or(DagError::MissingSinkDeadline(self.id))
     }
 
-    fn set_relative_deadline(
+    pub(crate) fn set_relative_deadline(
         &self,
         node_idx: NodeIndex,
         deadline: Duration,
@@ -508,7 +508,7 @@ impl Dag {
         }
     }
 
-    fn add_node_with_topic_edges(
+    pub(crate) fn add_node_with_topic_edges(
         &self,
         subscribe_topic_names: &[Cow<'static, str>],
         publish_topic_names: &[Cow<'static, str>],

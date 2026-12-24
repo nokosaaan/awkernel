@@ -411,6 +411,10 @@ struct DpWrapTask {
     absolute_deadline: u64,
     node_priority: u64,
     wake_time: u64,
+    /// With [`NODE_SLOTS`]: [`overrun_at`] when the node became ready. It
+    /// does not change while the node waits: the node finishes no job, and
+    /// releases are strictly periodic. `None`: not known yet.
+    overrun_at: Option<awkernel_lib::time::Instant>,
 }
 
 impl PartialOrd for DpWrapTask {
@@ -510,21 +514,34 @@ impl DpWrapData {
     /// behind are handled by [`overrun::after_look`]; the caller must call
     /// [`overrun::arm_deferred`] once it has released the locks.
     fn take_overrun(&mut self, now: awkernel_lib::time::Instant) -> Option<Arc<Task>> {
-        let before = self.ready_nodes.len();
-        self.ready_nodes
-            .retain(|_, entry| !is_finished(&entry.task));
-        let dropped = before - self.ready_nodes.len();
-        NUM_DAG_POOL_TASK_IN_QUEUE.fetch_sub(dropped as u32, Ordering::Relaxed);
-        let mut scan = overrun::Scan::default();
-        let key = self
-            .ready_nodes
-            .iter()
-            .filter(|(&(dag_id, node_id), _)| scan.add(overrun_at(dag_id, node_id), now))
-            // `DpWrapTask`'s order puts the earliest deadline last.
-            .max_by(|(_, a), (_, b)| a.cmp(b))
-            .map(|(&key, _)| key);
-        overrun::after_look(awkernel_lib::cpu::cpu_id(), scan, key.is_some());
-        self.remove_node(key?)
+        loop {
+            let mut scan = overrun::Scan::default();
+            let key = self
+                .ready_nodes
+                .iter_mut()
+                .filter_map(|(&key, entry)| {
+                    if entry.overrun_at.is_none() {
+                        entry.overrun_at = overrun_at(key.0, key.1);
+                    }
+                    scan.add(entry.overrun_at, now).then_some((key, entry))
+                })
+                // `DpWrapTask`'s order puts the earliest deadline last.
+                .max_by(|(_, a), (_, b)| (**a).cmp(&**b))
+                .map(|(key, _)| key);
+            if let Some(key) = key {
+                if self
+                    .ready_nodes
+                    .get(&key)
+                    .is_some_and(|entry| is_finished(&entry.task))
+                {
+                    // Terminated while it was ready: drop it and look again.
+                    self.remove_node(key);
+                    continue;
+                }
+            }
+            overrun::after_look(awkernel_lib::cpu::cpu_id(), scan, key.is_some());
+            return self.remove_node(key?);
+        }
     }
 }
 
@@ -589,6 +606,12 @@ impl Scheduler for DpWrapScheduler {
             return;
         }
 
+        // Before the lock: it searches the tables of the DAG.
+        let overruns = match node_id {
+            Some(node_id) if NODE_SLOTS => overrun_at(dag_id, node_id),
+            _ => None,
+        };
+
         let mut node = MCSNode::new();
         let mut guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
         if let (true, Some(node_id)) = (NODE_SLOTS, node_id) {
@@ -606,6 +629,7 @@ impl Scheduler for DpWrapScheduler {
                         absolute_deadline,
                         node_priority,
                         wake_time,
+                        overrun_at: overruns,
                     },
                 );
                 if replaced.is_none() {
@@ -645,10 +669,7 @@ impl Scheduler for DpWrapScheduler {
             // Otherwise one looks at the time it overruns, in case no slot
             // takes it before.
             let mut scan = overrun::Scan::default();
-            if scan.add(
-                overrun_at(dag_id, node_id),
-                awkernel_lib::time::Instant::now(),
-            ) {
+            if scan.add(overruns, awkernel_lib::time::Instant::now()) {
                 overrun::wake_idle_cpu();
             } else if let Some(at) = scan.next {
                 overrun::arm(at);
@@ -668,6 +689,7 @@ impl Scheduler for DpWrapScheduler {
                     absolute_deadline,
                     node_priority,
                     wake_time,
+                    overrun_at: None,
                 });
             NUM_DAG_POOL_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
         }
@@ -904,5 +926,175 @@ mod tests {
             .map(|&(id, s, e)| (id, s * l_j, e * l_j))
             .collect();
         assert_eq!(scaled, vec![(0, 0.0, 3.0), (1, 3.0, 8.0), (2, 8.0, 10.0)]);
+    }
+}
+
+/// Which overrun node a CPU in a no-DAG slot takes, through the scheduler
+/// itself.
+#[cfg(all(test, feature = "std", feature = "dagfluid_node"))]
+mod overrun_node_tests {
+    use super::*;
+    use crate::{
+        dag::create_dag,
+        dag_sched::{
+            job_table::{job_ring, register_dag_template, DagTemplate, SegmentTemplate},
+            node_table::{note_job_done, register_node_task},
+        },
+        task::{get_task, spawn_with_dag_info, DagInfo},
+    };
+    use alloc::{borrow::Cow, format, vec};
+    use awkernel_lib::time::Instant;
+    use core::time::Duration;
+    use std::sync::{Mutex as StdMutex, MutexGuard};
+
+    /// The scheduler's ready nodes are shared by all tests.
+    static READY_NODES: StdMutex<()> = StdMutex::new(());
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// Node 0 is the source of nodes 1, 2 and 3, whose slots end 10, 20 and
+    /// 30 ms after a release. The period is 100 ms. Node 2 goes before node
+    /// 1, and node 1 before node 3, when they are woken in this order.
+    struct TestDag {
+        id: u32,
+        /// The release of job 0.
+        release: Instant,
+        _ready_nodes: MutexGuard<'static, ()>,
+    }
+
+    impl TestDag {
+        fn new() -> Self {
+            let guard = READY_NODES.lock().unwrap();
+            let dag = create_dag();
+            let id = dag.get_id();
+            let topic = |node: u32| Cow::from(format!("overrun_{id}_{node}"));
+            dag.add_node_with_topic_edges(&[], &[topic(0)], None);
+            for node_id in 1..=3 {
+                let node = dag.add_node_with_topic_edges(&[topic(0)], &[topic(node_id)], None);
+                dag.set_relative_deadline(node, ms(100)).unwrap();
+            }
+            // They count when the wakes are at the same time.
+            for (node_id, priority) in [(2, 3), (1, 2), (3, 1)] {
+                dag.set_node_priority(node_id, priority);
+            }
+            let segments = (1..=3).map(|node_id| SegmentTemplate {
+                offset: ms(10) * (node_id - 1),
+                relative_deadline: ms(10),
+                concurrency: 1,
+                rate: 1.0,
+                gate_nodes: vec![],
+                active_nodes: vec![node_id],
+            });
+            let template = DagTemplate::new(ms(100), segments.collect()).unwrap();
+            register_dag_template(id, template).unwrap();
+            let release = Instant::now();
+            job_ring(id).unwrap().publish_release(release).unwrap();
+            Self {
+                id,
+                release,
+                _ready_nodes: guard,
+            }
+        }
+
+        fn register(&self, node_id: u32) {
+            // The task is not looked up here.
+            register_node_task(self.id, node_id, u32::MAX);
+        }
+
+        /// Spawn a task of the node, which makes the node ready.
+        fn make_ready(&self, node_id: u32) -> Arc<Task> {
+            let task_id = spawn_with_dag_info(
+                "overrun_node".into(),
+                async { Ok(()) },
+                SchedulerType::DpWrap(self.id),
+                DagInfo::new(self.id, node_id),
+            );
+            get_task(task_id).unwrap()
+        }
+
+        /// The node that a CPU in a no-DAG slot takes `at` after the release.
+        fn take(&self, at: Duration) -> Option<u32> {
+            let mut node = MCSNode::new();
+            let mut data = SCHEDULER.data.lock(&mut node);
+            let task = data.as_mut()?.take_overrun(self.release + at)?;
+            let mut node = MCSNode::new();
+            let info = task.info.lock(&mut node);
+            info.get_dag_info().map(|dag_info| dag_info.node_id)
+        }
+
+        fn is_ready(&self, node_id: u32) -> bool {
+            let mut node = MCSNode::new();
+            let data = SCHEDULER.data.lock(&mut node);
+            data.as_ref()
+                .is_some_and(|data| data.ready_nodes.contains_key(&(self.id, node_id)))
+        }
+    }
+
+    #[test]
+    fn overrun_nodes_are_taken_in_the_order_of_the_scheduler() {
+        let dag = TestDag::new();
+        for node_id in [2, 1, 3] {
+            dag.register(node_id);
+            dag.make_ready(node_id);
+        }
+        assert_eq!(dag.take(ms(9)), None);
+        assert_eq!(dag.take(ms(20)), Some(2));
+        assert_eq!(dag.take(ms(20)), Some(1));
+        assert_eq!(dag.take(ms(20)), None);
+        assert_eq!(dag.take(ms(30)), Some(3));
+    }
+
+    /// The tables are searched when a node becomes ready, not by every CPU
+    /// that looks for an overrun node while it holds the scheduler's lock.
+    #[test]
+    fn the_overrun_time_is_kept_from_the_wake() {
+        let dag = TestDag::new();
+        dag.register(1);
+        dag.make_ready(1);
+        // A search from here on would find the node on job 1.
+        note_job_done(dag.id, 1, 0);
+        assert_eq!(dag.take(ms(9)), None);
+        assert_eq!(dag.take(ms(10)), Some(1));
+    }
+
+    #[test]
+    fn a_new_wake_gets_the_overrun_time_of_the_next_job() {
+        let dag = TestDag::new();
+        dag.register(1);
+        dag.make_ready(1);
+        assert_eq!(dag.take(ms(10)), Some(1));
+        note_job_done(dag.id, 1, 0);
+        dag.make_ready(1);
+        assert_eq!(dag.take(ms(109)), None);
+        assert_eq!(dag.take(ms(110)), Some(1));
+    }
+
+    /// A node can become ready before its overrun time can be known.
+    #[test]
+    fn an_unknown_overrun_time_is_looked_up_again() {
+        let dag = TestDag::new();
+        dag.make_ready(1);
+        assert_eq!(dag.take(ms(10)), None);
+        dag.register(1);
+        assert_eq!(dag.take(ms(9)), None);
+        assert_eq!(dag.take(ms(10)), Some(1));
+    }
+
+    #[test]
+    fn a_terminated_node_is_dropped() {
+        let dag = TestDag::new();
+        dag.register(2);
+        let first = dag.make_ready(2);
+        dag.register(1);
+        dag.make_ready(1);
+        {
+            let mut node = MCSNode::new();
+            first.info.lock(&mut node).state = State::Terminated;
+        }
+        assert_eq!(dag.take(ms(20)), Some(1));
+        assert!(!dag.is_ready(2));
+        assert_eq!(dag.take(ms(20)), None);
     }
 }
