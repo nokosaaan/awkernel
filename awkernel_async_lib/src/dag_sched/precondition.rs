@@ -23,16 +23,16 @@
 //! before its metrics exist; structural errors (cycles, several sources,
 //! ...) are [`crate::dag`]'s own checks.
 
-use crate::{
-    dag::DagError,
-    dag_sched::{metrics::DagMetrics, policy::federated::FederatedVariant},
-};
+#[cfg(feature = "sched_edf")]
+use crate::dag_sched::policy::federated::FederatedVariant;
+use crate::{dag::DagError, dag_sched::metrics::DagMetrics};
 
 /// An admission policy, as the key of [`requirements`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     /// Federated, per variant (the batch path picks the variant from the
     /// task set's deadline type, see [`FederatedVariant::for_task_set`]).
+    #[cfg(feature = "sched_edf")]
     Federated(FederatedVariant),
     VFed,
     DagFluid,
@@ -61,14 +61,17 @@ pub enum Check {
 pub const fn requirements(policy: Policy) -> &'static [Check] {
     use Check::*;
     match policy {
+        #[cfg(feature = "sched_edf")]
         Policy::Federated(FederatedVariant::LiImplicit) => &[
             ImplicitDeadline,
             CriticalPathWithinDeadline,
             SlackForParallelWork,
         ],
+        #[cfg(feature = "sched_edf")]
         Policy::Federated(FederatedVariant::BaruahConstrained) => {
             &[ConstrainedDeadline, CriticalPathWithinDeadline]
         }
+        #[cfg(feature = "sched_edf")]
         Policy::Federated(FederatedVariant::BaruahArbitrary) => &[CriticalPathWithinDeadline],
         Policy::VFed => &[
             ConstrainedDeadline,
@@ -145,7 +148,7 @@ pub fn check_all<'a>(
         .try_for_each(|(i, m)| check(policy, i as u32, m))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sched_edf"))]
 mod tests {
     use super::*;
 

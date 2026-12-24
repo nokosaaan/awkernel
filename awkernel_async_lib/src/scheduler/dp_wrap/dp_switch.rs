@@ -13,9 +13,9 @@
 //!   taking DAG or task locks from the timer interrupt stopped later timers
 //!   from firing before (the earlier DP-boundary tracker hit this, 09-17).
 //! - [`prepare_preemption_on_cpu`] (start of `do_preemption`, the IPI 255
-//!   path): if the CPU is dirty, picks the successor from the entitled DAG's
-//!   ready queue and queues it as a preemption-pending task.
-//! - [`take_rotation`] (inside `do_preemption`): lets that successor
+//!   path): if the CPU is dirty, takes the successor from the entitled DAG's
+//!   ready queue and returns it.
+//! - [`rotates`] (inside `do_preemption`): lets that successor
 //!   preempt the running task even without a higher priority. DP-Wrap
 //!   gives CPU time by rate, not by priority, so a node of the newly
 //!   entitled DAG must win even if its deadline is later -- the same kind
@@ -65,7 +65,7 @@ use awkernel_lib::{
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(feature = "no_preempt"))]
-pub(crate) use preemption_side::{prepare_preemption_on_cpu, take_rotation};
+pub(crate) use preemption_side::{prepare_preemption_on_cpu, rotates};
 
 /// Set by the timer callback when the CPU's entitlement moved away from the
 /// DAG of the task it may be running; cleared by
@@ -187,7 +187,8 @@ fn on_dp_switch() {
         // voluntary preemption point catch it if the IPI were lost.
         request_preemption(cpu_id);
         let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-        awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
+        // The error is not logged: this can run in interrupt context.
+        let _ = awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
     }
 }
 
@@ -206,7 +207,8 @@ pub fn kick_cpu(cpu_id: usize) {
     };
     kick.store(true, Ordering::Release);
     let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-    awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
+    // The error is not logged: this can run in interrupt context.
+    let _ = awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
 }
 
 /// Four timestamps for every applied switch point (方式B, Step 5): the
@@ -468,7 +470,8 @@ pub(crate) fn nudge_cpu(cpu_id: usize) {
     dirty.store(true, Ordering::Release);
     request_preemption(cpu_id);
     let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-    awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
+    // The error is not logged: this can run in interrupt context.
+    let _ = awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
 }
 
 /// Planner side, event-driven (③): like [`kick_cpu`], but the CPU first
@@ -489,27 +492,11 @@ mod preemption_side {
         *,
     };
     use crate::{
-        scheduler::{push_preemption_pending, SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX},
+        scheduler::{SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX},
         task::{get_task, State},
     };
     use alloc::sync::Arc;
     use awkernel_lib::sync::mutex::MCSNode;
-    use core::sync::atomic::AtomicU32;
-
-    /// The task id [`prepare_preemption_on_cpu`] queued as the successor for an
-    /// entitlement change (0: none). Only that task gets [`take_rotation`]'s
-    /// exception.
-    static ROTATION_TASK: [AtomicU32; NUM_MAX_CPU] = array![_ => AtomicU32::new(0); NUM_MAX_CPU];
-
-    /// The DAG a `DpWrap` task belongs to, or `None` for any other scheduler.
-    fn dpwrap_dag_of(task: &Task) -> Option<u32> {
-        let mut node = MCSNode::new();
-        let info = task.info.lock(&mut node);
-        match info.scheduler_type {
-            SchedulerType::DpWrap(dag_id) => Some(dag_id),
-            _ => None,
-        }
-    }
 
     /// The `(dag_id, node_id)` of a `DpWrap` task that is a DAG node.
     fn dpwrap_node_of(task: &Task) -> Option<(u32, u32)> {
@@ -565,9 +552,10 @@ mod preemption_side {
 
     /// Called at the start of `do_preemption` on `cpu_id` (the IPI 255 path).
     /// Handles a pending [`kick_cpu`], then, if the entitlement moved away from
-    /// the running task's DAG, queues the entitled DAG's next task as the
-    /// preemption-pending successor.
-    pub(crate) fn prepare_preemption_on_cpu(cpu_id: usize) {
+    /// the running task's DAG, takes the entitled DAG's next task out of the
+    /// ready tasks and returns it as the successor of the running task. The
+    /// caller must run it or wake it again.
+    pub(crate) fn prepare_preemption_on_cpu(cpu_id: usize) -> Option<Arc<Task>> {
         measure::mark(cpu_id, measure::ENTERED);
         if KICK
             .get(cpu_id)
@@ -588,29 +576,28 @@ mod preemption_side {
             .get(cpu_id)
             .is_some_and(|dirty| dirty.swap(false, Ordering::AcqRel));
         if !dirty {
-            return;
+            return None;
         }
         let (dag_id, slot) = own_slot();
         let Some(dag_id) = dag_id else {
             if NODE_SLOTS {
-                no_dag_successor(cpu_id);
-            } else {
-                measure::finish(cpu_id, measure::TO_NONE);
+                return no_dag_successor(cpu_id);
             }
-            return;
+            measure::finish(cpu_id, measure::TO_NONE);
+            return None;
         };
         let Some(current) = get_current_task(cpu_id).and_then(get_task) else {
             // Went idle meanwhile: the run loop picks the DAG up by itself.
             measure::set_path(cpu_id, measure::IDLE);
-            return;
+            return None;
         };
         let slot = if NODE_SLOTS { slot } else { None };
         let same = match slot {
             Some(slot) if slot.node_id == switch_table::ANY_NODE => {
-                dpwrap_dag_of(&current) == Some(dag_id)
+                current.dpwrap_dag() == Some(dag_id)
             }
             Some(slot) => dpwrap_node_of(&current) == Some((dag_id, slot.node_id)),
-            None => dpwrap_dag_of(&current) == Some(dag_id),
+            None => current.dpwrap_dag() == Some(dag_id),
         };
         if let Some(slot) = slot {
             if same {
@@ -625,7 +612,7 @@ mod preemption_side {
         }
         if same {
             measure::finish(cpu_id, measure::SAME);
-            return;
+            return None;
         }
         // No ready node of the entitled DAG (or the slot's node is not ready
         // for the slot's job): the running task keeps the CPU until one
@@ -652,7 +639,7 @@ mod preemption_side {
             .or_else(|| {
                 // The slot's node is not ready: stop the running node and
                 // leave the slot empty.
-                dpwrap_dag_of(&current)?;
+                current.dpwrap_dag()?;
                 if placeholder_of(cpu_id) == Some(current.id) {
                     return None;
                 }
@@ -664,30 +651,27 @@ mod preemption_side {
         };
         let Some(successor) = successor else {
             measure::finish(cpu_id, measure::NO_SUCCESSOR);
-            return;
+            return None;
         };
         measure::decided(cpu_id, successor.id);
-        if let Some(rotation) = ROTATION_TASK.get(cpu_id) {
-            rotation.store(successor.id, Ordering::Release);
-        }
-        push_preemption_pending(cpu_id, successor);
+        Some(successor)
     }
 
     /// With [`NODE_SLOTS`], in a no-DAG slot: an overrun node keeps running;
     /// any other running DAG-Fluid node gives the CPU to the overrun ready
     /// node with the earliest deadline, or is stopped (placeholder) if there
     /// is none.
-    fn no_dag_successor(cpu_id: usize) {
+    fn no_dag_successor(cpu_id: usize) -> Option<Arc<Task>> {
         let Some(current) = get_current_task(cpu_id).and_then(get_task) else {
             measure::set_path(cpu_id, measure::IDLE);
-            return;
+            return None;
         };
-        if dpwrap_dag_of(&current).is_none()
+        if current.dpwrap_dag().is_none()
             || placeholder_of(cpu_id) == Some(current.id)
             || super::super::task_overrun(&current)
         {
             measure::finish(cpu_id, measure::TO_NONE);
-            return;
+            return None;
         }
         let successor = match super::super::take_overrun_node() {
             Some(task) => Some(task),
@@ -698,37 +682,25 @@ mod preemption_side {
         };
         let Some(successor) = successor else {
             measure::finish(cpu_id, measure::NO_SUCCESSOR);
-            return;
+            return None;
         };
         measure::decided(cpu_id, successor.id);
-        if let Some(rotation) = ROTATION_TASK.get(cpu_id) {
-            rotation.store(successor.id, Ordering::Release);
-        }
-        push_preemption_pending(cpu_id, successor);
+        Some(successor)
     }
 
-    /// Called by `do_preemption` before its priority check: true if `next` is
-    /// the successor [`prepare_preemption_on_cpu`] queued for an entitlement
-    /// change and may therefore preempt `current` regardless of priority.
-    pub(crate) fn take_rotation(cpu_id: usize, current: &Task, next: &Task) -> bool {
-        let Some(rotation) = ROTATION_TASK.get(cpu_id) else {
-            return false;
-        };
-        if rotation
-            .compare_exchange(next.id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
+    /// Called by `do_preemption`: true if `next`, the successor that
+    /// [`prepare_preemption_on_cpu`] returned, may preempt `current`
+    /// regardless of priority.
+    pub(crate) fn rotates(cpu_id: usize, current: &Task, next: &Task) -> bool {
         if NODE_SLOTS {
-            // `next` is the slot's node (checked when it was queued), and
+            // `next` is the slot's node (checked when it was taken), and
             // any other DAG-Fluid node gives way to it, of the same DAG or not.
-            return dpwrap_dag_of(current).is_some() && dpwrap_dag_of(next).is_some();
+            return current.dpwrap_dag().is_some() && next.dpwrap_dag().is_some();
         }
         rotation_allowed(
             entitlement_of(cpu_id),
-            dpwrap_dag_of(current),
-            dpwrap_dag_of(next),
+            current.dpwrap_dag(),
+            next.dpwrap_dag(),
         )
     }
 }
@@ -736,7 +708,7 @@ mod preemption_side {
 /// Whether `next` may preempt `current` regardless of priority: the CPU is
 /// entitled to `next`'s DAG and `current` belongs to another DAG-Fluid DAG.
 /// A running task of any other scheduler keeps the normal priority rule.
-// Used by `preemption_side::take_rotation`, which `no_preempt` compiles out.
+// Used by `preemption_side::rotates`, which `no_preempt` compiles out.
 #[cfg_attr(feature = "no_preempt", allow(dead_code))]
 fn rotation_allowed(
     entitled: Option<u32>,

@@ -74,7 +74,7 @@ pub async fn run() {
 /// urgent, causing the two tasks to repeatedly preempt each other for the
 /// same core — isolates whether a stall under that churn is specific to
 /// `scheduler::active_vp` or a property of the shared
-/// `invoke_preemption`/`do_preemption`/`PREEMPTED_TASKS` machinery
+/// `request_preemption`/`do_preemption`/`PREEMPTED_TASKS` machinery
 /// regardless of which scheduler drives it.
 async fn test_control_clustered_edf_same_priority_churn() {
     log::info!("=== test_control_clustered_edf_same_priority_churn start ===");

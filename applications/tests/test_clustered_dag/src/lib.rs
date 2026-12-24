@@ -66,6 +66,7 @@ pub async fn run() {
         vec![Cow::from("c_topic0")],
         SchedulerType::EDF(5, set),
         period,
+        None,
     )
     .await;
 
@@ -82,6 +83,7 @@ pub async fn run() {
         vec![Cow::from("c_topic0")],
         vec![Cow::from("c_topic1"), Cow::from("c_topic2")],
         SchedulerType::EDF(10, set),
+        None,
     )
     .await;
 
@@ -98,6 +100,7 @@ pub async fn run() {
         vec![Cow::from("c_topic1")],
         vec![Cow::from("c_topic3")],
         SchedulerType::EDF(10, set),
+        None,
     )
     .await;
 
@@ -114,6 +117,7 @@ pub async fn run() {
         vec![Cow::from("c_topic2")],
         vec![Cow::from("c_topic4")],
         SchedulerType::EDF(10, set),
+        None,
     )
     .await;
 
@@ -129,6 +133,7 @@ pub async fn run() {
         vec![Cow::from("c_topic3"), Cow::from("c_topic4")],
         SchedulerType::EDF(10, set),
         Duration::from_secs(1),
+        None,
     )
     .await;
 

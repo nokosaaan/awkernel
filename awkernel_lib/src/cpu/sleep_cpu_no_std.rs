@@ -314,7 +314,8 @@ impl SleepCpu for SleepCpuNoStd {
                         // A polling CPU sees the tag change by itself.
                         if !idle_poll(cpu_id) {
                             let irq = crate::interrupt::get_wakeup_irq();
-                            crate::interrupt::send_ipi(irq, cpu_id as u32);
+                            // The error is not logged, because the logger can be the caller.
+                            let _ = crate::interrupt::send_ipi(irq, cpu_id as u32);
                         }
                         return true;
                     }
@@ -323,7 +324,7 @@ impl SleepCpu for SleepCpuNoStd {
                     // wake-up already pending
                     if !idle_poll(cpu_id) {
                         let irq = crate::interrupt::get_wakeup_irq();
-                        crate::interrupt::send_ipi(irq, cpu_id as u32);
+                        let _ = crate::interrupt::send_ipi(irq, cpu_id as u32);
                     }
                     return false;
                 }

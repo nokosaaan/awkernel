@@ -48,18 +48,14 @@ pub(crate) mod overrun;
 pub mod slot_measure;
 pub mod switch_table;
 
-use super::perf_wake;
 use super::{
-    get_priority, peek_preemption_pending, push_preemption_pending, ConditionalNext, Scheduler,
-    SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
+    get_priority, perf_wake, request_preemption, start_running, ConditionalNext, Scheduler,
+    SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX,
 };
 use crate::task::NUM_DAG_POOL_TASK_IN_QUEUE;
 use crate::{
     dag::calculate_and_update_dag_deadline,
-    task::{
-        get_task, get_task_running, get_tasks_running, set_current_task, set_need_preemption,
-        State, MAX_TASK_PRIORITY,
-    },
+    task::{get_task_running, set_current_task, PriorityValue, State, MAX_TASK_PRIORITY},
 };
 use alloc::{
     collections::{BTreeMap, BinaryHeap},
@@ -71,10 +67,7 @@ use awkernel_lib::{
     cpu::NUM_MAX_CPU,
     sync::mutex::{MCSNode, Mutex},
 };
-use core::{
-    cmp::max,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use switch_table::NodeSlot;
 
 /// McNaughton's wrap-around algorithm. `densities` are `(BlockId, density)`
@@ -146,6 +139,15 @@ pub(crate) fn entitlement_of(cpu_id: usize) -> Option<u32> {
         },
         None => None,
     }
+}
+
+/// The CPUs that are entitled to `dag_id` now and not reserved by clustered
+/// tasks. A `DpWrap` task must never preempt a CPU that some *other* DAG
+/// currently owns the entitlement for.
+pub(super) fn entitled_cpus(dag_id: u32) -> impl Iterator<Item = usize> {
+    (1..awkernel_lib::cpu::num_cpu()).filter(move |&cpu| {
+        entitlement_of(cpu) == Some(dag_id) && !crate::task::is_cpu_reserved(cpu)
+    })
 }
 
 /// Whether slots belong to single nodes (the `dagfluid_node` feature): a
@@ -561,6 +563,9 @@ impl Scheduler for DpWrapScheduler {
                     };
                     let released = perf_wake::take();
 
+                    // `PriorityInfo` cannot hold a later deadline.
+                    let absolute_deadline = absolute_deadline.min(MAX_TASK_PRIORITY);
+
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
                     info.update_absolute_deadline(absolute_deadline);
@@ -585,10 +590,10 @@ impl Scheduler for DpWrapScheduler {
         }
 
         let mut node = MCSNode::new();
-        let guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+        let mut guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
         if let (true, Some(node_id)) = (NODE_SLOTS, node_id) {
             // Per-node slots: the node enters the ready set here, and the
-            // CPU holding its slot switches to it (no `invoke_preemption`).
+            // CPU holding its slot switches to it (no `request_preemption`).
             perf_wake::enqueue(&task, released);
             let task_id = task.id;
             {
@@ -650,13 +655,11 @@ impl Scheduler for DpWrapScheduler {
             }
             return;
         }
-        if !perf_wake::enqueue_and_decide(&task, released, || {
-            self.invoke_preemption(task.clone(), dag_id)
-        }) {
+        perf_wake::enqueue(&task, released);
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
-            let internal_data = data.get_or_insert_with(DpWrapData::new);
-            internal_data
+            data.get_or_insert_with(DpWrapData::new)
                 .queues
                 .entry(dag_id)
                 .or_default()
@@ -667,13 +670,14 @@ impl Scheduler for DpWrapScheduler {
                     wake_time,
                 });
             NUM_DAG_POOL_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
-            drop(data);
-
-            // Every enqueue goes through this function, including the re-wakes
-            // that bypass `ArcWake::wake`, so notify the primary CPU here to
-            // wake an idle worker.
-            awkernel_lib::cpu::wake_cpu(0);
         }
+
+        perf_wake::decide(|| request_preemption(&mut guard, &task, None, entitled_cpus(dag_id)));
+
+        // Every enqueue goes through this function, including the re-wakes
+        // that bypass `ArcWake::wake`, so notify the primary CPU here to
+        // wake an idle worker.
+        awkernel_lib::cpu::wake_cpu(0);
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
@@ -719,9 +723,6 @@ impl Scheduler for DpWrapScheduler {
             {
                 let mut node = MCSNode::new();
                 let mut task_info = task.info.lock(&mut node);
-                if task_info.state == State::Preempted {
-                    task_info.need_preemption = false;
-                }
                 task_info.state = State::Running;
                 set_current_task(cpu_id, task.id);
                 dp_switch::measure::decided(cpu_id, task.id);
@@ -744,9 +745,6 @@ impl Scheduler for DpWrapScheduler {
                     continue;
                 }
 
-                if task_info.state == State::Preempted {
-                    task_info.need_preemption = false;
-                }
                 task_info.state = State::Running;
                 set_current_task(cpu_id, task.task.id);
                 // The run loop picked the entitled DAG's task up: the
@@ -759,11 +757,51 @@ impl Scheduler for DpWrapScheduler {
         }
     }
 
-    fn get_next_if(&self, _pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
-        // `get_next_if` runs on the primary CPU, and CPU 0 is not in the DAG pool, so it never
-        // takes a task from this queue (`get_next_task_if` does not even
-        // examine it; this only satisfies the trait).
-        ConditionalNext::Empty
+    fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
+        // With per-node slots, only a switch takes a node from a CPU that
+        // runs another task (`dp_switch::prepare_preemption_on_cpu`).
+        if NODE_SLOTS {
+            return ConditionalNext::Empty;
+        }
+        let (Some(dag_id), _) = own_slot() else {
+            return ConditionalNext::Empty;
+        };
+
+        let mut node = MCSNode::new();
+        let mut data = self.data.lock(&mut node);
+        let Some(queue) = (*data)
+            .as_mut()
+            .and_then(|data| data.queues.get_mut(&dag_id))
+        else {
+            return ConditionalNext::Empty;
+        };
+
+        loop {
+            let Some(head) = queue.peek() else {
+                return ConditionalNext::Empty;
+            };
+            if !is_finished(&head.task) && !pred(head.task.priority.value()) {
+                return ConditionalNext::Rejected;
+            }
+            let Some(DpWrapTask { task, .. }) = queue.pop() else {
+                return ConditionalNext::Empty;
+            };
+            NUM_DAG_POOL_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
+
+            {
+                let mut node = MCSNode::new();
+                let mut task_info = task.info.lock(&mut node);
+                if matches!(task_info.state, State::Terminated | State::Panicked) {
+                    continue;
+                }
+                start_running(&task, &mut task_info);
+            }
+            return ConditionalNext::Taken(task);
+        }
+    }
+
+    fn leaves_task_to_idle_cpu(&self) -> bool {
+        true
     }
 
     fn scheduler_name(&self) -> SchedulerType {
@@ -779,62 +817,6 @@ pub static SCHEDULER: DpWrapScheduler = DpWrapScheduler {
     data: Mutex::new(None),
     priority: get_priority(&SchedulerType::DpWrap(0)),
 };
-
-impl DpWrapScheduler {
-    /// Same shape as `EDFScheduler::invoke_preemption`, restricted to
-    /// CPUs currently entitled to `dag_id` (see [`ENTITLEMENT`]) rather than
-    /// every running CPU -- a `DpWrap` task must never preempt a CPU that
-    /// some *other* DAG currently owns the entitlement for.
-    fn invoke_preemption(&self, task: Arc<Task>, dag_id: u32) -> bool {
-        if !PREEMPTION_ENABLED {
-            return false;
-        }
-
-        let tasks_running = get_tasks_running()
-            .into_iter()
-            .filter(|rt| rt.task_id != 0) // Filter out idle CPUs.
-            .collect::<alloc::vec::Vec<_>>();
-
-        if tasks_running.iter().any(|rt| rt.task_id == task.id) {
-            return false;
-        }
-
-        // An idle CPU currently entitled to `dag_id` will pick this task up
-        // on its own next `get_next` poll; no forced preemption needed.
-        let entitled_idle_cpu_exists = (1..awkernel_lib::cpu::num_cpu())
-            .any(|cpu| entitlement_of(cpu) == Some(dag_id) && get_task_running(cpu).task_id == 0);
-        if entitled_idle_cpu_exists {
-            return false;
-        }
-
-        let preemption_target = tasks_running
-            .iter()
-            .filter(|rt| {
-                !crate::task::is_cpu_reserved(rt.cpu_id)
-                    && entitlement_of(rt.cpu_id) == Some(dag_id)
-            })
-            .filter_map(|rt| {
-                get_task(rt.task_id).map(|t| {
-                    let highest_pending = peek_preemption_pending(rt.cpu_id).unwrap_or(t.clone());
-                    (max(t, highest_pending), rt.cpu_id)
-                })
-            })
-            .min();
-
-        let Some((target_task, target_cpu)) = preemption_target else {
-            return false;
-        };
-        if task.preempts(&target_task) {
-            push_preemption_pending(target_cpu, task);
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(target_task.id, target_cpu);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, target_cpu as u32);
-            return true;
-        }
-
-        false
-    }
-}
 
 #[cfg(test)]
 mod tests {

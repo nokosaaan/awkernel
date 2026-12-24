@@ -64,6 +64,12 @@ pub async fn run_tasks() -> Result<(), Cow<'static, str>> {
     #[cfg(feature = "test_voluntary_preemption")]
     test_voluntary_preemption::run().await; // test for voluntary preemption
 
+    #[cfg(feature = "test_wake_irq_disabled")]
+    test_wake_irq_disabled::run().await; // test for waking a task with interrupts disabled
+
+    #[cfg(feature = "test_clustered_claim")]
+    test_clustered_claim::run().await; // test for the preemption request of a clustered task
+
     #[cfg(feature = "test_edf")]
     test_edf::run().await; // test for EDF scheduler
 
@@ -72,6 +78,9 @@ pub async fn run_tasks() -> Result<(), Cow<'static, str>> {
 
     #[cfg(feature = "test_active_vp")]
     test_active_vp::run().await; // smoke test for V-Fed's pure active-VP scheduling path
+
+    #[cfg(feature = "test_gedf")]
+    test_gedf::run().await; // test for Global Earliest Deadline First scheduler
 
     #[cfg(feature = "test_llft")]
     test_llft::run().await;

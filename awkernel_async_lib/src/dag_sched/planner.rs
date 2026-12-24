@@ -438,7 +438,7 @@ pub fn spawn_planner() {
         run_planner(),
         #[cfg(feature = "dagfluid_event")]
         run_planner_event(),
-        crate::scheduler::SchedulerType::PrioritizedFIFO(31),
+        crate::scheduler::SchedulerType::system_main(),
     );
 }
 

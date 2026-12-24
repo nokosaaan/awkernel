@@ -44,38 +44,46 @@
 //! terminated/panicked-skipping loop shared by every clustered scheduler in
 //! this codebase.
 
-use super::perf_wake;
 use super::{
-    active_vp, get_priority, passive_vp, peek_preemption_pending, push_preemption_pending,
-    ClusteredTask, ConditionalNext, Scheduler, SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX,
-    PREEMPTION_ENABLED,
+    active_vp, get_priority, passive_vp, perf_wake,
+    vp_queue::{self, VpQueue},
+    ClusteredKey, ClusteredTask, ConditionalNext, Scheduler, SchedulerType, Task,
 };
 use crate::{
     dag::{calculate_and_update_dag_deadline, is_job_release_wake},
-    task::{
-        get_task, get_task_running, set_current_task, set_need_preemption, State, MAX_TASK_PRIORITY,
-    },
+    task::{PriorityValue, MAX_TASK_PRIORITY},
 };
-use affinity_btree_queue::{AffinityBTreeQueue, DEFAULT_MIN_DEGREE};
 use alloc::{sync::Arc, vec::Vec};
 use awkernel_lib::{
-    cpu::{masked_workers, num_cpu, CpuSet, CPU_SET_WORDS},
+    cpu::{masked_workers, num_cpu, CpuSet},
     sync::mutex::{MCSNode, Mutex},
 };
-
-type MixedVpQueue = AffinityBTreeQueue<
-    (u64, u64, u64),
-    ClusteredTask<Arc<Task>>,
-    DEFAULT_MIN_DEGREE,
-    CPU_SET_WORDS,
->;
 
 /// A popped queue entry held aside by `get_next`: `(key, cpu_set, task)`.
 type DeferredEntry = ((u64, u64, u64), CpuSet, ClusteredTask<Arc<Task>>);
 
 pub struct MixedVpScheduler {
-    data: Mutex<Option<MixedVpQueue>>,
+    data: Mutex<Option<VpQueue>>,
     priority: u8,
+}
+
+/// Whether `cpu_id` may take `task` now: by the active-VP rule on a core of
+/// the task's own `active_set`, by the passive-VP rule on a borrowed one.
+fn may_take(task: &Task, cpu_id: usize) -> bool {
+    let active_set = {
+        let mut node = MCSNode::new();
+        let info = task.info.lock(&mut node);
+        match info.scheduler_type {
+            SchedulerType::MixedVp(active_set, _, _) => active_set,
+            // The task has panicked: `start` or its next wake handles it.
+            _ => return true,
+        }
+    };
+    if active_set.contains(cpu_id) {
+        active_vp::active_eligible(cpu_id)
+    } else {
+        !passive_vp::active_vp_is_busy(cpu_id)
+    }
 }
 
 impl Scheduler for MixedVpScheduler {
@@ -113,6 +121,9 @@ impl Scheduler for MixedVpScheduler {
                     };
                     let released = perf_wake::take();
 
+                    // `PriorityInfo` cannot hold a later deadline.
+                    let absolute_deadline = absolute_deadline.min(MAX_TASK_PRIORITY);
+
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
                     info.update_absolute_deadline(absolute_deadline);
@@ -144,34 +155,30 @@ impl Scheduler for MixedVpScheduler {
             active_vp::set_leading(cpu, leading_cpu);
         }
 
-        let mut node = MCSNode::new();
-        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-
-        if !perf_wake::enqueue_and_decide(&task, released, || self.invoke_preemption(task.clone()))
-        {
-            let mut node_inner = MCSNode::new();
-            let mut data = self.data.lock(&mut node_inner);
-            let queue = data.get_or_insert_with(|| MixedVpQueue::new(num_cpu()));
-            let _ = queue.push(
-                (absolute_deadline, u64::MAX - node_priority, wake_time),
-                cpu_set,
-                ClusteredTask::new(task.clone()),
-            );
-            drop(data);
-
-            // Every enqueue goes through this function, including the re-wakes
-            // that bypass `ArcWake::wake`, so notify the primary CPU here to
-            // wake an idle worker in the set (same as `EDFScheduler`).
-            awkernel_lib::cpu::wake_cpu(0);
-        }
+        vp_queue::enqueue(
+            &self.data,
+            &task,
+            (absolute_deadline, u64::MAX - node_priority, wake_time),
+            cpu_set,
+            released,
+        );
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
+        match self.get_next_if(&|_| true) {
+            ConditionalNext::Taken(task) => Some(task),
+            ConditionalNext::Empty | ConditionalNext::Rejected => None,
+        }
+    }
+
+    fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
         let cpu_id = awkernel_lib::cpu::cpu_id();
 
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
-        let queue = (*data).as_mut()?;
+        let Some(queue) = (*data).as_mut() else {
+            return ConditionalNext::Empty;
+        };
 
         // Entries popped but not eligible for `cpu_id` *specifically* right
         // now (see the module doc) — held aside and re-pushed unchanged
@@ -180,62 +187,56 @@ impl Scheduler for MixedVpScheduler {
         // for.
         let mut deferred: Vec<DeferredEntry> = Vec::new();
 
-        let dispatched = loop {
-            let Some((key, entry_cpu_set, mut entry)) = queue.pop_for_cpu(cpu_id) else {
-                break None;
+        let next = loop {
+            let Some(key) = queue.peek_key_for_cpu(cpu_id) else {
+                break ConditionalNext::Empty;
+            };
+            if !pred(vp_queue::key_priority(self.priority, &key)) {
+                break ConditionalNext::Rejected;
+            }
+            let Some((_, entry_cpu_set, mut entry)) = queue.remove(&key) else {
+                break ConditionalNext::Empty;
             };
             let Some(task) = entry.take() else {
                 continue;
             };
 
-            let active_set = {
-                let mut node = MCSNode::new();
-                let info = task.info.lock(&mut node);
-                match info.scheduler_type {
-                    SchedulerType::MixedVp(active_set, _, _) => active_set,
-                    _ => unreachable!(),
-                }
-            };
-
-            let eligible = if active_set.contains(cpu_id) {
-                active_vp::active_eligible(cpu_id)
-            } else {
-                !passive_vp::active_vp_is_busy(cpu_id)
-            };
-
-            if !eligible {
-                deferred.push((key.priority, entry_cpu_set, ClusteredTask::new(task)));
+            let entry = ClusteredTask::new(task.clone());
+            if !may_take(&task, cpu_id) {
+                deferred.push((key.priority, entry_cpu_set, entry));
                 continue;
             }
-
-            let mut node = MCSNode::new();
-            let mut task_info = task.info.lock(&mut node);
-
-            if matches!(task_info.state, State::Terminated | State::Panicked) {
-                continue;
+            if let Some(task) = vp_queue::start(entry) {
+                break ConditionalNext::Taken(task);
             }
-            if task_info.state == State::Preempted {
-                task_info.need_preemption = false;
-            }
-            task_info.state = State::Running;
-            set_current_task(cpu_id, task.id);
-            drop(task_info);
-
-            break Some(task);
         };
 
         for (priority, entry_cpu_set, entry) in deferred {
             let _ = queue.push(priority, entry_cpu_set, entry);
         }
 
-        dispatched
+        next
     }
 
-    fn get_next_if(&self, _pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
-        // `get_next_if` runs on the primary CPU, and spawn removes CPU 0 from every mixed-VP set, so it never
-        // takes a task from this queue (`get_next_task_if` does not even
-        // examine it; this only satisfies the trait).
-        ConditionalNext::Empty
+    /// An entry that `get_next_if` deferred has got another key, so its claim
+    /// is not found here. `get_next_if` finds it instead, if this CPU may
+    /// take it.
+    fn get_claimed_if(
+        &self,
+        key: &ClusteredKey,
+        pred: &dyn Fn(PriorityValue) -> bool,
+    ) -> ConditionalNext {
+        // The rule depends on the task, which the key does not tell. An idle
+        // CPU therefore examines the queue in `get_next` (see
+        // `vp_queue::is_preempting`).
+        if !vp_queue::is_preempting() {
+            return ConditionalNext::Empty;
+        }
+        vp_queue::take_claimed_if(&self.data, self.priority, key, pred)
+    }
+
+    fn leaves_task_to_idle_cpu(&self) -> bool {
+        true
     }
 
     fn scheduler_name(&self) -> SchedulerType {
@@ -260,66 +261,3 @@ pub static SCHEDULER: MixedVpScheduler = MixedVpScheduler {
     data: Mutex::new(None),
     priority: get_priority(&SchedulerType::MixedVp(CpuSet::empty(), 0, CpuSet::empty())),
 };
-
-impl MixedVpScheduler {
-    /// Identical in structure to `EDFScheduler::invoke_preemption`
-    /// (see that module): find the lowest-priority running-or-pending
-    /// victim across `task`'s cpu_set (here, `active_set ∪ passive_set`)
-    /// and preempt it if `task` outranks it. Safe to reuse verbatim across
-    /// both halves of the union: on `task`'s own `active_set`, the only
-    /// possible victim is a lower-priority leftover there (exclusive core
-    /// ownership rules out any other DAG's active-VP task); on a borrowed
-    /// `passive_set` core, `PriorityInfo`'s packed scheduler-class tier
-    /// (`MixedVp` below `ActiveVp`) already prevents `task.preempts(&target_task)`
-    /// from ever being true when `target_task` is that core's true
-    /// active-VP owner.
-    fn invoke_preemption(&self, task: Arc<Task>) -> bool {
-        if !PREEMPTION_ENABLED {
-            return false;
-        }
-
-        let cpu_set = task.cpu_set.expect("Task has no CPU set");
-
-        let mut victim: Option<(usize, Arc<Task>)> = None;
-
-        for cpu_id in cpu_set.iter() {
-            let task_running = get_task_running(cpu_id);
-
-            if task_running.task_id == task.id {
-                return false;
-            }
-            if task_running.task_id == 0 {
-                return false;
-            }
-
-            let task_running = get_task(task_running.task_id);
-            let task_pending = peek_preemption_pending(cpu_id);
-
-            let target_task = match (task_running, task_pending) {
-                (Some(running), Some(pending)) => running.max(pending),
-                (Some(running), None) => running,
-                (None, Some(pending)) => pending,
-                (None, None) => return false,
-            };
-
-            match victim {
-                Some((_, ref lowest)) if target_task >= *lowest => (),
-                _ => victim = Some((cpu_id, target_task)),
-            }
-        }
-
-        let Some((victim_cpu, target_task)) = victim else {
-            return false;
-        };
-
-        if task.preempts(&target_task) {
-            push_preemption_pending(victim_cpu, task);
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(target_task.id, victim_cpu);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, victim_cpu as u32);
-            return true;
-        }
-
-        false
-    }
-}

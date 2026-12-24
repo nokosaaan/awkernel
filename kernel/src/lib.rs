@@ -78,7 +78,7 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         task::spawn(
             "main".into(),
             unsafe { __awkernel_user_main() },
-            SchedulerType::PrioritizedFIFO(31),
+            SchedulerType::system_main(),
         );
 
         // Auto-reboot for real hardware (see config::AUTO_REBOOT_* doc).
@@ -211,7 +211,7 @@ fn spawn_auto_reboot() {
             );
             awkernel_lib::arch::x86_64::power::reboot();
         },
-        SchedulerType::PrioritizedFIFO(31),
+        SchedulerType::system_main(),
     );
 }
 

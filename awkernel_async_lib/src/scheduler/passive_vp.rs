@@ -4,7 +4,7 @@
 //! (Theorem 2/4's passive-VPs).
 //!
 //! Structurally almost identical to [`super::edf`] (same
-//! cpu_set-restricted affinity queue, same `invoke_preemption` pattern,
+//! cpu_set-restricted affinity queue, same preemption requests,
 //! copied rather than shared because it is a separate, independently
 //! reasoned-about priority tier — see `crate::scheduler::SchedulerType`'s
 //! doc on `PRIORITY_LIST` ordering). The one addition: [`get_next`] yields
@@ -20,8 +20,7 @@
 //! A passive-VP task can never need to preempt the active-VP owner: since
 //! `PriorityInfo` packs `(scheduler_class_priority, task_priority)` and
 //! `ActiveVp` sits above `PassiveVp` in `PRIORITY_LIST`, the generic
-//! `task.preempts(&target_task)` comparison [`PassiveVpScheduler::invoke_preemption`]
-//! reuses from `EDF` is *never* true when `target_task` is the
+//! priority comparison of `scheduler::request_preemption` is *never* true when `target_task` is the
 //! active-VP owner — no special case needed, the packed comparison already
 //! rules it out.
 //!
@@ -30,26 +29,22 @@
 //! - O(1): one atomic load (`get_task_running`) plus one bounded lookup
 //!   (`get_scheduler_type_by_task_id`, itself a `BTreeMap` lookup bounded
 //!   by the live task count) and one info-lock acquisition — the same cost
-//!   `EDF`'s existing `invoke_preemption` already pays per
+//!   `scheduler::request_preemption` already pays per
 //!   candidate cpu, not a new class of expense.
 //! - Never panics.
 
-use super::perf_wake;
 use super::{
-    get_priority, peek_preemption_pending, push_preemption_pending, ClusteredTask, ConditionalNext,
-    Scheduler, SchedulerType, Task, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
+    get_priority, perf_wake,
+    vp_queue::{self, VpQueue},
+    ClusteredKey, ConditionalNext, Scheduler, SchedulerType, Task,
 };
 use crate::{
     dag::calculate_and_update_dag_deadline,
-    task::{
-        get_scheduler_type_by_task_id, get_task, get_task_running, set_current_task,
-        set_need_preemption, State, MAX_TASK_PRIORITY,
-    },
+    task::{get_scheduler_type_by_task_id, get_task_running, PriorityValue, MAX_TASK_PRIORITY},
 };
-use affinity_btree_queue::{AffinityBTreeQueue, DEFAULT_MIN_DEGREE};
 use alloc::sync::Arc;
 use awkernel_lib::{
-    cpu::{masked_workers, num_cpu, CpuSet, CPU_SET_WORDS},
+    cpu::{masked_workers, num_cpu, CpuSet},
     sync::mutex::{MCSNode, Mutex},
 };
 
@@ -81,18 +76,8 @@ pub(crate) fn active_vp_is_busy(cpu_id: usize) -> bool {
     }
 }
 
-/// Same key/ordering as `EDF`/`ActiveVp` (see those modules):
-/// reused verbatim rather than redesigned, since nothing about the
-/// passive-VP role changes what a reasonable dispatch order looks like.
-type PassiveVpQueue = AffinityBTreeQueue<
-    (u64, u64, u64),
-    ClusteredTask<Arc<Task>>,
-    DEFAULT_MIN_DEGREE,
-    CPU_SET_WORDS,
->;
-
 pub struct PassiveVpScheduler {
-    data: Mutex<Option<PassiveVpQueue>>,
+    data: Mutex<Option<VpQueue>>,
     priority: u8,
 }
 
@@ -116,6 +101,9 @@ impl Scheduler for PassiveVpScheduler {
                     };
                     let released = perf_wake::take();
 
+                    // `PriorityInfo` cannot hold a later deadline.
+                    let absolute_deadline = absolute_deadline.min(MAX_TASK_PRIORITY);
+
                     task.priority
                         .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
                     info.update_absolute_deadline(absolute_deadline);
@@ -136,25 +124,13 @@ impl Scheduler for PassiveVpScheduler {
             unreachable!("PassiveVp: cpu_set {cpu_set:?} was not normalized by spawn");
         }
 
-        let mut node = MCSNode::new();
-        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-        if !perf_wake::enqueue_and_decide(&task, released, || self.invoke_preemption(task.clone()))
-        {
-            let mut node_inner = MCSNode::new();
-            let mut data = self.data.lock(&mut node_inner);
-            let queue = data.get_or_insert_with(|| PassiveVpQueue::new(num_cpu()));
-            let _ = queue.push(
-                (absolute_deadline, u64::MAX - node_priority, wake_time),
-                cpu_set,
-                ClusteredTask::new(task.clone()),
-            );
-            drop(data);
-
-            // Every enqueue goes through this function, including the re-wakes
-            // that bypass `ArcWake::wake`, so notify the primary CPU here to
-            // wake an idle worker in the set (same as `EDFScheduler`).
-            awkernel_lib::cpu::wake_cpu(0);
-        }
+        vp_queue::enqueue(
+            &self.data,
+            &task,
+            (absolute_deadline, u64::MAX - node_priority, wake_time),
+            cpu_set,
+            released,
+        );
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
@@ -163,39 +139,35 @@ impl Scheduler for PassiveVpScheduler {
             return None;
         }
 
-        let mut node = MCSNode::new();
-        let mut data = self.data.lock(&mut node);
-        let queue = (*data).as_mut()?;
-
-        loop {
-            let (_, _, mut entry) = queue.pop_for_cpu(cpu_id)?;
-            let Some(task) = entry.take() else {
-                continue;
-            };
-
-            {
-                let mut node = MCSNode::new();
-                let mut task_info = task.info.lock(&mut node);
-
-                if matches!(task_info.state, State::Terminated | State::Panicked) {
-                    continue;
-                }
-                if task_info.state == State::Preempted {
-                    task_info.need_preemption = false;
-                }
-                task_info.state = State::Running;
-                set_current_task(cpu_id, task.id);
-            }
-
-            return Some(task);
+        match vp_queue::take_head_if(&self.data, self.priority, &|_| true) {
+            ConditionalNext::Taken(task) => Some(task),
+            ConditionalNext::Empty | ConditionalNext::Rejected => None,
         }
     }
 
-    fn get_next_if(&self, _pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
-        // `get_next_if` runs on the primary CPU, and spawn removes CPU 0 from every passive-VP set, so it never
-        // takes a task from this queue (`get_next_task_if` does not even
-        // examine it; this only satisfies the trait).
-        ConditionalNext::Empty
+    fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
+        // The same rule as in `get_next`. A task that this CPU must not take
+        // stays in the run queue, so other schedulers are examined.
+        if active_vp_is_busy(awkernel_lib::cpu::cpu_id()) {
+            return ConditionalNext::Empty;
+        }
+        vp_queue::take_head_if(&self.data, self.priority, pred)
+    }
+
+    fn get_claimed_if(
+        &self,
+        key: &ClusteredKey,
+        pred: &dyn Fn(PriorityValue) -> bool,
+    ) -> ConditionalNext {
+        // See `vp_queue::is_preempting`.
+        if !vp_queue::is_preempting() && active_vp_is_busy(awkernel_lib::cpu::cpu_id()) {
+            return ConditionalNext::Empty;
+        }
+        vp_queue::take_claimed_if(&self.data, self.priority, key, pred)
+    }
+
+    fn leaves_task_to_idle_cpu(&self) -> bool {
+        true
     }
 
     fn scheduler_name(&self) -> SchedulerType {
@@ -220,62 +192,6 @@ pub static SCHEDULER: PassiveVpScheduler = PassiveVpScheduler {
     data: Mutex::new(None),
     priority: get_priority(&SchedulerType::PassiveVp(CpuSet::empty())),
 };
-
-impl PassiveVpScheduler {
-    /// Identical in structure to `EDFScheduler::invoke_preemption`
-    /// (see that module and this module's doc for why it is safe to reuse
-    /// verbatim: the packed `PriorityInfo` comparison already prevents this
-    /// from ever displacing an active-VP owner).
-    fn invoke_preemption(&self, task: Arc<Task>) -> bool {
-        if !PREEMPTION_ENABLED {
-            return false;
-        }
-
-        let cpu_set = task.cpu_set.expect("Task has no CPU set");
-
-        let mut victim: Option<(usize, Arc<Task>)> = None;
-
-        for cpu_id in cpu_set.iter() {
-            let task_running = get_task_running(cpu_id);
-
-            if task_running.task_id == task.id {
-                return false;
-            }
-            if task_running.task_id == 0 {
-                return false;
-            }
-
-            let task_running = get_task(task_running.task_id);
-            let task_pending = peek_preemption_pending(cpu_id);
-
-            let target_task = match (task_running, task_pending) {
-                (Some(running), Some(pending)) => running.max(pending),
-                (Some(running), None) => running,
-                (None, Some(pending)) => pending,
-                (None, None) => return false,
-            };
-
-            match victim {
-                Some((_, ref lowest)) if target_task >= *lowest => (),
-                _ => victim = Some((cpu_id, target_task)),
-            }
-        }
-
-        let Some((victim_cpu, target_task)) = victim else {
-            return false;
-        };
-
-        if task.preempts(&target_task) {
-            push_preemption_pending(victim_cpu, task);
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(target_task.id, victim_cpu);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, victim_cpu as u32);
-            return true;
-        }
-
-        false
-    }
-}
 
 #[cfg(test)]
 mod tests {

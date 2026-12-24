@@ -15,6 +15,7 @@ default-features = false
 [dependencies.awkernel_async_lib]
 path = "../../awkernel_async_lib"
 default-features = false
+features = ["sched_edf", "sched_prioritized_fifo"]
 
 [dev-dependencies]
 rand = "0.9"
@@ -28,7 +29,7 @@ yaml-peg = { version = "1.0.8", default-features = false, features = ["serde"] }
 [build-dependencies.awkernel_async_lib]
 path = "../../awkernel_async_lib"
 default-features = false
-features = ["std"]
+features = ["std", "sched_edf", "sched_prioritized_fifo"]
 
 [features]
 default = ["milliseconds"]

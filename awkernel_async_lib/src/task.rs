@@ -12,7 +12,7 @@ mod preempt;
 #[cfg(feature = "cpu_time_work")]
 pub mod cpu_time;
 
-use crate::scheduler::{self, get_scheduler, pop_preemption_pending, Scheduler, SchedulerType};
+use crate::scheduler::{self, get_scheduler, Scheduler, SchedulerType};
 use alloc::{
     borrow::Cow,
     collections::{btree_map, BTreeMap},
@@ -55,7 +55,7 @@ static RUNNING: [AtomicU32; NUM_MAX_CPU] = array![_ => AtomicU32::new(0); NUM_MA
 pub(crate) static MAX_TASK_PRIORITY: u64 = (1 << 56) - 1; // Maximum task priority.
 
 /// Total number of tasks in the queues of the regular-pool schedulers
-/// (PrioritizedFIFO/RR/Panicked). Each of these schedulers increments it when
+/// (GEDF/PrioritizedFIFO/RR/Panicked). Each of these schedulers increments it when
 /// it pushes a task to its queue and decrements it when it pops one, so it
 /// counts every path that calls `wake_task`, including the re-wakes that
 /// bypass `ArcWake::wake`.
@@ -132,7 +132,11 @@ pub(crate) fn reserve_cpu(cpu_id: usize) {
 /// DAGs) is reserved at admission instead, by
 /// `dag_sched::resource::allocate_cluster` ([`reserve_cpu`]).
 fn reserves_cpus(sched: &SchedulerType, _set: CpuSet) -> bool {
-    !matches!(sched, SchedulerType::EDF(_, _))
+    match sched {
+        #[cfg(feature = "sched_edf")]
+        SchedulerType::EDF(_, _) => false,
+        _ => true,
+    }
 }
 
 /// Undo one [`reserve_cpu`] call.
@@ -185,29 +189,15 @@ impl Task {
         self.scheduler.scheduler_name()
     }
 
-    /// True if `self` must preempt `other`, i.e. `self` has a strictly higher
-    /// priority (scheduler priority, then task priority; see `PriorityInfo`).
-    ///
-    /// Equal priorities never preempt. Within a priority level the schedulers
-    /// are FIFO (PrioritizedFIFO, EDF on equal deadlines) or
-    /// rotate by their own time quantum (PrioritizedRR), so a task woken while
-    /// an equal-priority task is running waits in the run queue instead of
-    /// displacing it.
-    ///
-    /// The one exception is the PrioritizedRR time quantum:
-    /// `PrioritizedRRScheduler::invoke_preemption_tick` pushes the next
-    /// runnable task to the preemption-pending heap if its priority is at
-    /// least that of the running task, and `preempt::do_preemption` lets such
-    /// an equal-priority pending task preempt a running PrioritizedRR task so
-    /// that the quantum rotates tasks of the same priority.
-    ///
-    /// This is deliberately not `self > other`: [`Ord`] for `Task` breaks
-    /// priority ties by task ID to give the preemption-pending heaps a total
-    /// order, and that tie-break must not decide whether a running task is
-    /// preempted.
-    #[inline(always)]
-    pub(crate) fn preempts(&self, other: &Self) -> bool {
-        self.priority > other.priority
+    /// The DAG of a DAG-Fluid (`SchedulerType::DpWrap`) task, or `None` for
+    /// any other scheduler.
+    pub(crate) fn dpwrap_dag(&self) -> Option<u32> {
+        let mut node = MCSNode::new();
+        let info = self.info.lock(&mut node);
+        match info.scheduler_type {
+            SchedulerType::DpWrap(dag_id) => Some(dag_id),
+            _ => None,
+        }
     }
 }
 
@@ -218,22 +208,6 @@ impl PartialEq for Task {
 }
 
 impl Eq for Task {}
-
-impl PartialOrd for Task {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Task {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        // Higher (larger) priority is greater.
-        match self.priority.cmp(&other.priority) {
-            core::cmp::Ordering::Equal => self.id.cmp(&other.id),
-            ord => ord,
-        }
-    }
-}
 
 unsafe impl Sync for Task {}
 unsafe impl Send for Task {}
@@ -288,8 +262,13 @@ pub struct TaskInfo {
     last_executed_time: awkernel_lib::time::Instant,
     absolute_deadline: Option<u64>,
     need_sched: bool,
-    pub(crate) need_preemption: bool,
     panicked: bool,
+
+    /// Only the deadline-based schedulers read this.
+    #[cfg_attr(
+        not(any(feature = "sched_edf", feature = "sched_llft", feature = "sched_gedf")),
+        allow(dead_code)
+    )]
     pub(crate) dag_info: Option<DagInfo>,
 
     #[cfg(feature = "dvfs")]
@@ -462,9 +441,7 @@ impl Tasks {
                 // Only EDF/LLFT take this generic path. `cpu_set()` is also
                 // `Some` for the V-Fed schedulers below, which need their own
                 // normalization (leading core, disjoint active/passive sets).
-                let cpu_set = if let SchedulerType::EDF(_, set) | SchedulerType::LLFT(_, set) =
-                    scheduler_type
-                {
+                let cpu_set = if let Some(set) = scheduler_type.plain_cpu_set() {
                     // CPU 0 is the primary core and cannot run clustered tasks.
                     let masked = masked_workers(set, num_cpu());
                     let normalized = if masked.is_empty() {
@@ -479,13 +456,7 @@ impl Tasks {
                     } else {
                         masked
                     };
-                    scheduler_type = match scheduler_type {
-                        SchedulerType::EDF(deadline, _) => SchedulerType::EDF(deadline, normalized),
-                        SchedulerType::LLFT(deadline, _) => {
-                            SchedulerType::LLFT(deadline, normalized)
-                        }
-                        other => other,
-                    };
+                    scheduler_type = scheduler_type.with_cpu_set(normalized);
                     Some(normalized)
                 } else if let SchedulerType::ActiveVp(set, leading_cpu) = scheduler_type {
                     // Same normalization as EDF above; ActiveVp
@@ -591,7 +562,6 @@ impl Tasks {
                     last_executed_time: awkernel_lib::time::Instant::now(),
                     absolute_deadline: None,
                     need_sched: false,
-                    need_preemption: false,
                     panicked: false,
                     dag_info,
 
@@ -604,11 +574,9 @@ impl Tasks {
 
                 // Set the task priority.
                 // If the scheduler implements dynamic priority scheduling, the task priority will be updated later.
-                let task_priority = match scheduler_type {
-                    SchedulerType::PrioritizedFIFO(priority)
-                    | SchedulerType::PrioritizedRR(priority) => priority as u64,
-                    _ => MAX_TASK_PRIORITY,
-                };
+                let task_priority = scheduler_type
+                    .fixed_priority()
+                    .map_or(MAX_TASK_PRIORITY, u64::from);
 
                 let task = Task {
                     name,
@@ -648,13 +616,6 @@ impl Tasks {
                 // Check next candidate.
                 id += 1;
             }
-        }
-    }
-
-    #[inline(always)]
-    fn wake(&self, id: u32) {
-        if let Some(task) = self.id_to_task.get(&id) {
-            task.clone().wake();
         }
     }
 
@@ -762,7 +723,7 @@ pub fn inner_spawn(
     dag_info: Option<DagInfo>,
     #[cfg(feature = "dvfs")] freq: Option<u64>,
 ) -> u32 {
-    if let SchedulerType::PrioritizedFIFO(p) | SchedulerType::PrioritizedRR(p) = sched_type {
+    if let Some(p) = sched_type.fixed_priority() {
         if p > HIGHEST_PRIORITY {
             log::warn!(
                 "Task priority should be between 0 and {HIGHEST_PRIORITY}. It is addressed as {HIGHEST_PRIORITY}."
@@ -1878,17 +1839,14 @@ pub fn run_main() {
         #[cfg(feature = "perf")]
         perf::start_kernel();
 
+        #[cfg(feature = "dvfs")]
         let cpu_id = awkernel_lib::cpu::cpu_id();
-        if scheduler::PREEMPTION_ENABLED && RUNNING[cpu_id].load(Ordering::Relaxed) == 0 {
-            // Re-wake all preemption-pending tasks, because the preemption is no longer required.
-            while let Some(p) = pop_preemption_pending(cpu_id) {
-                p.scheduler.wake_task(p);
-            }
-        }
 
+        // A preemption requested for the previous task of this CPU needs no
+        // handling here: the task that requested it is in the run queue, and
+        // `scheduler::get_next_task()` withdraws the request when it
+        // dequeues the best task for this CPU.
         if let Some(task) = get_next_task() {
-            PREEMPTION_REQUEST[cpu_id].store(false, Ordering::Relaxed);
-
             #[cfg(not(feature = "no_preempt"))]
             {
                 // If the next task is a preempted task, then the current task will yield to the thread holding the next task.
@@ -2141,16 +2099,10 @@ pub fn run_main() {
                 }
             }
         } else {
-            // A waker that read this CPU as busy can pin a task here after the
-            // re-wake at the top of the loop. While this CPU runs no task, the
-            // preemption IPI can leave that task pinned, so re-wake it instead
-            // of sleeping. `get_next_task` took `GLOBAL_WAKE_GET_MUTEX`, so this
-            // check sees the pin of every such waker.
-            if scheduler::PREEMPTION_ENABLED && scheduler::peek_preemption_pending(cpu_id).is_some()
-            {
-                continue;
-            }
-
+            // A woken task is always in a run queue, and every enqueue
+            // notifies the primary CPU, which wakes this CPU. So nothing has
+            // to be checked before sleeping, even if a waker read this CPU
+            // as busy and requested a preemption on it.
             #[cfg(feature = "perf")]
             perf::start_idle();
 
@@ -2186,9 +2138,11 @@ pub unsafe fn run() {
 /// Wake `task_id` up.
 #[inline(always)]
 pub fn wake(task_id: u32) {
-    let mut node = MCSNode::new();
-    let gurad = TASKS.lock(&mut node);
-    gurad.wake(task_id);
+    // The lock of `TASKS` must be released before the task is woken, because
+    // the schedulers lock `TASKS` again to examine the running tasks.
+    if let Some(task) = get_task(task_id) {
+        task.wake();
+    }
 }
 
 pub fn get_tasks() -> Vec<Arc<Task>> {
@@ -2281,55 +2235,72 @@ pub fn get_scheduler_type_by_task_id(task_id: u32) -> Option<SchedulerType> {
     })
 }
 
+/// Request a preemption on `cpu_id`.
+///
+/// This must be called with `GLOBAL_WAKE_GET_MUTEX` held, as
+/// `clear_preemption_request()` is, so that a request made after `cpu_id`
+/// chose its task is not lost.
 #[inline(always)]
-pub fn set_need_preemption(task_id: u32, cpu_id: usize) {
-    let mut node = MCSNode::new();
-    let tasks = TASKS.lock(&mut node);
-
-    if let Some(task) = tasks.id_to_task.get(&task_id) {
-        let mut node = MCSNode::new();
-        let mut info = task.info.lock(&mut node);
-        info.need_preemption = true;
-    }
-
+pub(crate) fn set_need_preemption(cpu_id: usize) {
     PREEMPTION_REQUEST[cpu_id].store(true, Ordering::Release);
 }
 
-/// Ask `cpu_id` to preempt at its next voluntary preemption point, without
-/// taking any lock (unlike [`set_need_preemption`]), so it is usable from
-/// interrupt context. A fallback for a preemption IPI that might not be
-/// delivered (see `dp_wrap::dp_switch`).
+/// Withdraw the preemption request on `cpu_id`.
+///
+/// This must be called with `GLOBAL_WAKE_GET_MUTEX` held, as the wake paths
+/// call `set_need_preemption()` with it held, so that a request made after
+/// the calling CPU chose its task is not lost.
+#[inline(always)]
+pub(crate) fn clear_preemption_request(cpu_id: usize) {
+    PREEMPTION_REQUEST[cpu_id].store(false, Ordering::Release);
+}
+
+/// Ask `cpu_id` to preempt at its next voluntary preemption point. Unlike
+/// [`set_need_preemption`], this does not need `GLOBAL_WAKE_GET_MUTEX`, so it
+/// is usable from interrupt context, but the request can be withdrawn by a
+/// task choice made at the same time. A fallback for a preemption IPI that
+/// might not be delivered (see `dp_wrap::dp_switch`).
 pub(crate) fn request_preemption(cpu_id: usize) {
     if let Some(request) = PREEMPTION_REQUEST.get(cpu_id) {
         request.store(true, Ordering::Release);
     }
 }
 
+/// Mark the task running on the calling CPU as panicked. This is called by
+/// the panic handler before the stack is unwound.
+///
+/// No preemption is performed here. The panic can have happened with the
+/// mutex of the schedulers held, and the preemption locks that mutex, so it
+/// would deadlock on the calling CPU. The mutex is released when the stack
+/// is unwound, and the panicked task is preempted like other tasks after
+/// that.
 pub fn panicking() {
     let Some(task_id) = get_current_task(awkernel_lib::cpu::cpu_id()) else {
         return;
     };
 
-    {
+    let mut node = MCSNode::new();
+    let tasks = TASKS.lock(&mut node);
+
+    if let Some(task) = tasks.id_to_task.get(&task_id) {
         let mut node = MCSNode::new();
-        let tasks = TASKS.lock(&mut node);
-
-        if let Some(task) = tasks.id_to_task.get(&task_id) {
-            let mut node = MCSNode::new();
-            let mut info = task.info.lock(&mut node);
-            info.scheduler_type = SchedulerType::Panicked;
-            info.panicked = true;
-        } else {
-            #[allow(clippy::needless_return)]
-            return;
-        }
-    }
-
-    #[cfg(not(feature = "no_preempt"))]
-    unsafe {
-        preempt::preemption();
+        let mut info = task.info.lock(&mut node);
+        info.scheduler_type = SchedulerType::Panicked;
+        info.panicked = true;
     }
 }
+
+/// A snapshot of [`PriorityInfo`]: the scheduler priority in the upper bits
+/// and the task priority in the lower bits. A larger value is a higher
+/// priority.
+#[cfg(target_pointer_width = "64")]
+pub(crate) type PriorityValue = u64;
+
+/// A snapshot of [`PriorityInfo`]: the scheduler priority in the upper bits
+/// and the task priority in the lower bits. A larger value is a higher
+/// priority.
+#[cfg(target_pointer_width = "32")]
+pub(crate) type PriorityValue = u32;
 
 pub struct PriorityInfo {
     #[cfg(target_pointer_width = "64")]
@@ -2350,6 +2321,12 @@ impl PriorityInfo {
         }
     }
 
+    /// Return the current priority as a plain value.
+    #[inline(always)]
+    pub(crate) fn value(&self) -> PriorityValue {
+        self.priority.load(Ordering::Relaxed)
+    }
+
     #[cfg(target_pointer_width = "64")]
     pub fn update_priority_info(&self, scheduler_priority: u8, task_priority: u64) {
         self.priority.store(
@@ -2367,13 +2344,13 @@ impl PriorityInfo {
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u64 {
+    pub(crate) fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u64 {
         assert!(task_priority < (1 << 56), "Task priority exceeds 56 bits");
         ((scheduler_priority as u64) << 56) | (task_priority & ((1 << 56) - 1))
     }
 
     #[cfg(target_pointer_width = "32")]
-    fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u32 {
+    pub(crate) fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u32 {
         let task_priority_32 = task_priority as u32;
         assert!(
             task_priority_32 < (1 << 24),
@@ -2467,5 +2444,93 @@ pub fn wake_workers() {
                 num_regular_pool_tasks -= 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn poll_next_runnable_task() -> bool {
+    let Some(task) = scheduler::get_next_fifo_task_for_test() else {
+        return false;
+    };
+
+    let cpu_id = awkernel_lib::cpu::cpu_id();
+    let w = waker_ref(&task);
+    let mut ctx = Context::from_waker(&w);
+
+    let result = {
+        let mut node = MCSNode::new();
+        let Some(mut guard) = task.future.try_lock(&mut node) else {
+            RUNNING[cpu_id].store(0, Ordering::Relaxed);
+            task.wake();
+            return true;
+        };
+
+        if guard.is_terminated() {
+            RUNNING[cpu_id].store(0, Ordering::Relaxed);
+            return true;
+        }
+
+        {
+            let mut node = MCSNode::new();
+            let info = task.info.lock(&mut node);
+            if matches!(info.state, State::Terminated | State::Panicked) {
+                RUNNING[cpu_id].store(0, Ordering::Relaxed);
+                return true;
+            }
+        }
+
+        guard.poll_unpin(&mut ctx)
+    };
+
+    let running_id = RUNNING[cpu_id].swap(0, Ordering::Relaxed);
+    assert_eq!(running_id, task.id);
+
+    let mut node = MCSNode::new();
+    let mut info = task.info.lock(&mut node);
+    match result {
+        Poll::Pending => {
+            if !matches!(info.state, State::Terminated | State::Panicked) {
+                info.state = State::Waiting;
+                if info.need_sched {
+                    info.need_sched = false;
+                    drop(info);
+                    task.clone().wake();
+                }
+            }
+        }
+        Poll::Ready(_) => {
+            info.state = State::Terminated;
+            drop(info);
+            let mut node = MCSNode::new();
+            let mut tasks = TASKS.lock(&mut node);
+            tasks.remove(task.id);
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn terminate_task_for_test(task_id: u32) {
+    let task = {
+        let mut node = MCSNode::new();
+        let mut tasks = TASKS.lock(&mut node);
+        let task = tasks.id_to_task.get(&task_id).cloned();
+        tasks.remove(task_id);
+        task
+    };
+
+    if let Some(task) = task {
+        {
+            let mut node = MCSNode::new();
+            let mut info = task.info.lock(&mut node);
+            info.state = State::Terminated;
+            info.need_sched = false;
+        }
+        // Drop the reactor future immediately so any pending `Sleep` cancels cleanly
+        // outside the sleep handler callback.
+        let mut node = MCSNode::new();
+        let mut future = task.future.lock(&mut node);
+        *future = futures::future::ready(Ok(())).boxed().fuse();
     }
 }
