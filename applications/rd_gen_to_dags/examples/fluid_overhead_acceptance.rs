@@ -6,12 +6,13 @@
 //!
 //! Usage: `fluid_overhead_acceptance <manifest.jsonl> <pool_cpus>
 //! <dag|node> <edge_us>,<node_us>,<slot_us>... [--every N] [--keep-cpu]
-//! [--clusters] [--verbose]`
+//! [--clusters | --grouped] [--slack <us>|max] [--verbose]`
 //!
 //! `--every N` uses each N-th task set only; `--keep-cpu` plans with
 //! `RD_GEN_FLUID_LAYOUT=keep_cpu`, `--clusters` with
-//! `RD_GEN_FLUID_CLUSTERS=per_dag` (`on_clusters`: accepted without sharing); `--verbose` prints one line per
-//! task set. The YAML's time unit is taken as milliseconds.
+//! `RD_GEN_FLUID_CLUSTERS=per_dag` and `--grouped` with `grouped`
+//! (`on_clusters`: accepted without sharing the whole pool), `--slack` with
+//! `RD_GEN_FLUID_SLACK_US`; `--verbose` prints one line per task set. The YAML's time unit is taken as milliseconds.
 
 extern crate alloc;
 
@@ -25,7 +26,7 @@ mod fluid_offline;
 mod parse_yaml;
 
 use awkernel_async_lib::dag_sched::fluid_table::Layout;
-use fluid_offline::{Overhead, PlanError, plan_clusters, plan_offline};
+use fluid_offline::{Clusters, Options, Overhead, PlanError, plan_clusters};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -99,28 +100,48 @@ fn main() -> ExitCode {
     } else {
         Layout::Wrap
     };
-    let clusters = args.iter().any(|a| a == "--clusters");
-    args.retain(|a| !["--verbose", "--keep-cpu", "--clusters"].contains(&a.as_str()));
+    let clusters = if args.iter().any(|a| a == "--grouped") {
+        Clusters::Grouped
+    } else if args.iter().any(|a| a == "--clusters") {
+        Clusters::PerDag
+    } else {
+        Clusters::None
+    };
+    args.retain(|a| !["--verbose", "--keep-cpu", "--clusters", "--grouped"].contains(&a.as_str()));
+    let mut max_slack = Some(Duration::ZERO);
+    if let Some(i) = args.iter().position(|a| a == "--slack") {
+        max_slack = match args.get(i + 1).map(String::as_str) {
+            Some("max") => Some(Duration::MAX),
+            us => us.and_then(|us| us.parse().ok()).map(Duration::from_micros),
+        };
+        args.drain(i..(i + 2).min(args.len()));
+    }
     let mut every = 1;
     if let Some(i) = args.iter().position(|a| a == "--every") {
         every = args.get(i + 1).and_then(|n| n.parse().ok()).unwrap_or(0);
         args.drain(i..(i + 2).min(args.len()));
     }
     let overheads: Option<Vec<Overhead>> = args.iter().skip(3).map(|a| parse_overhead(a)).collect();
-    let (Some(manifest), Some(Ok(cpus)), Some(mode), Some(overheads), true) = (
+    let (Some(manifest), Some(Ok(cpus)), Some(mode), Some(overheads), Some(max_slack), true) = (
         args.first(),
         args.get(1).map(|n| n.parse::<usize>()),
         args.get(2)
             .filter(|m| ["dag", "node"].contains(&m.as_str())),
         overheads.filter(|o| !o.is_empty()),
+        max_slack,
         every > 0,
     ) else {
         eprintln!(
-            "usage: fluid_overhead_acceptance <manifest.jsonl> <pool_cpus> <dag|node> <edge_us>,<node_us>,<slot_us>... [--every N] [--keep-cpu] [--clusters] [--verbose]"
+            "usage: fluid_overhead_acceptance <manifest.jsonl> <pool_cpus> <dag|node> <edge_us>,<node_us>,<slot_us>... [--every N] [--keep-cpu] [--clusters | --grouped] [--slack <us>|max] [--verbose]"
         );
         return ExitCode::from(2);
     };
-    let per_node = mode == "node";
+    let options = Options {
+        per_node: mode == "node",
+        layout,
+        clusters,
+        max_slack,
+    };
 
     let text = fs::read_to_string(manifest).expect("cannot read the manifest");
     let sets: Vec<TaskSet> = text
@@ -147,21 +168,23 @@ fn main() -> ExitCode {
                     let dags = parse_yaml::parse_dags(&yamls).expect("cannot parse a DAG file");
                     for (o, overhead) in overheads.iter().enumerate() {
                         let unit = |v: f64| Duration::try_from_secs_f64(v / 1e3).ok();
-                        let plan = if clusters {
-                            plan_clusters(&dags, cpus, per_node, unit, overhead, layout)
-                        } else {
-                            plan_offline(&dags, cpus, per_node, unit, overhead, layout)
-                        };
+                        let plan = plan_clusters(&dags, cpus, unit, overhead, &options);
+                        let n = dags.len();
                         if verbose {
                             let result = match &plan {
                                 Ok(p) => format!(
-                                    "admitted {}/{} rounds {} spans {} shortest {} us clusters {:?}",
-                                    p.admitted.len(),
-                                    dags.len(),
+                                    "admitted {n}/{n} rounds {} spans {} shortest {} us clusters {:?} slack_us {:?}",
                                     p.rounds,
                                     p.table.spans.len(),
                                     p.table.min_span_ns() / 1000,
                                     p.clusters
+                                        .iter()
+                                        .map(|c| (c.cpus, &c.dags))
+                                        .collect::<Vec<_>>(),
+                                    p.charges
+                                        .iter()
+                                        .map(|c| c.slack.as_micros())
+                                        .collect::<Vec<_>>()
                                 ),
                                 Err(e) => format!("{e:?}"),
                             };
@@ -173,13 +196,10 @@ fn main() -> ExitCode {
                         match plan {
                             Ok(plan) => {
                                 tally.most_rounds = tally.most_rounds.max(plan.rounds);
-                                if plan.admitted.len() == dags.len() {
-                                    tally.accepted += 1;
-                                    tally.on_clusters += usize::from(!plan.clusters.is_empty());
-                                } else {
-                                    tally.not_admitted += 1;
-                                }
+                                tally.accepted += 1;
+                                tally.on_clusters += usize::from(!plan.clusters.is_empty());
                             }
+                            Err(PlanError::NotAdmitted { .. }) => tally.not_admitted += 1,
                             Err(PlanError::Table(_)) => tally.table += 1,
                             Err(PlanError::SlotsNotSettled) => tally.unsettled += 1,
                         }

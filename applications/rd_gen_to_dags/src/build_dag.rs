@@ -1371,14 +1371,15 @@ async fn build_dag_impl(
         // The same preparation the offline switch table generation runs on
         // the host (`build.rs`), so both admit the same DAGs with the same
         // segments (see `fluid_offline`).
+        let charge = crate::FLUID_SLOT_CHARGES
+            .get(_file_index)
+            .copied()
+            .unwrap_or_default();
         let fluid = crate::fluid_offline::fluid_dag(
             &dag_data,
             crate::time_unit::convert_duration_f64,
             &crate::FLUID_OVERHEAD,
-            crate::FLUID_SLOT_CHARGES
-                .get(_file_index)
-                .copied()
-                .unwrap_or_default(),
+            charge,
         )
         .map_err(|e| {
             log::warn!("DAG#{dag_id}: cannot prepare it for DAG-Fluid: {e:?}");
@@ -1391,10 +1392,15 @@ async fn build_dag_impl(
         // segment of rate `C/D*` without a node list (TC 2020/2022 Sect. 8).
         let sched_type = SchedulerType::DpWrap(dag_id);
         log::info!(
-            "DAG#{dag_id}: admitted (dagfluid, {}) required_capacity={:.3} {} -> {sched_type:?}",
-            if crate::FLUID_CLUSTERS.is_empty() { "shared pool" } else { "own cluster" },
+            "DAG#{dag_id}: admitted (dagfluid, {}) required_capacity={:.3} {} slack={:?} -> {sched_type:?}",
+            match crate::FLUID_CLUSTERS.iter().find(|(_, dags)| dags.contains(&_file_index)) {
+                None => "shared pool",
+                Some((_, [_])) => "own cluster",
+                Some(_) => "grouped cluster",
+            },
             fluid.required,
-            if fluid.is_seq { "tau_seq" } else { "tau_paral" }
+            if fluid.is_seq { "tau_seq" } else { "tau_paral" },
+            charge.slack
         );
         for (j, seg) in fluid.segments.iter().enumerate() {
             log::info!(

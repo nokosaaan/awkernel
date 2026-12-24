@@ -1865,16 +1865,20 @@ where
             Attribute::default(),
         );
 
-        // DAG-Fluid DAGs record each job's release (the tick target, not the
-        // wake-up time) for the per-core dispatch planner; `None` otherwise.
-        // Looked up once here so the per-release path takes no lock.
+        // Each job's release (the tick target, not the wake-up time) goes to
+        // the timeline, and for DAG-Fluid DAGs to the per-core dispatch
+        // planner's ring (`None` otherwise). Looked up once here so the
+        // per-release path takes no lock.
         let job_ring = crate::dag_sched::job_table::job_ring(dag_info.dag_id);
 
         // Consume the first tick here to start the loop's main body without an initial delay.
         let release = interval.tick().await;
+        // The same number `finish_job` gives the source's job.
+        let mut job: u64 = 0;
         crate::dag_sched::job_table::notify_job_release(
             job_ring.as_deref(),
             dag_info.dag_id,
+            job,
             release,
         );
 
@@ -1926,9 +1930,11 @@ where
 
             dag.set_next_release_time(interval.next_tick_target());
             let release = interval.tick().await;
+            job = job.wrapping_add(1);
             crate::dag_sched::job_table::notify_job_release(
                 job_ring.as_deref(),
                 dag_info.dag_id,
+                job,
                 release,
             );
         }

@@ -12,8 +12,9 @@
 //! planning code) for `RD_GEN_FLUID_POOL_CPUS` pool CPUs, leaving room for
 //! the run-time costs `RD_GEN_FLUID_EDGE_US`, `RD_GEN_FLUID_NODE_US` and
 //! `RD_GEN_FLUID_SLOT_US` (`fluid_offline::Overhead`; 0 by default).
-//! `RD_GEN_FLUID_LAYOUT` chooses where the threads go inside each DP, and
-//! `RD_GEN_FLUID_CLUSTERS=per_dag` gives each DAG CPUs of its own.
+//! `RD_GEN_FLUID_LAYOUT` chooses where the threads go inside each DP,
+//! `RD_GEN_FLUID_CLUSTERS` which DAGs share CPUs (`per_dag`, `grouped`), and
+//! `RD_GEN_FLUID_SLACK_US` how early each DAG is planned to finish.
 
 extern crate alloc;
 
@@ -27,6 +28,7 @@ mod fluid_offline;
 mod parse_yaml;
 
 use awkernel_async_lib::dag_sched::fluid_table::Layout;
+use fluid_offline::Clusters;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -90,13 +92,31 @@ fn layout_from_env() -> Layout {
 }
 
 /// `RD_GEN_FLUID_CLUSTERS`: `none` (default, all DAGs share the pool) or
-/// `per_dag` (`fluid_offline::plan_clusters`).
-fn clusters_from_env() -> bool {
+/// `per_dag` or `grouped` (`fluid_offline::Clusters`).
+fn clusters_from_env() -> Clusters {
     println!("cargo:rerun-if-env-changed=RD_GEN_FLUID_CLUSTERS");
     match env::var("RD_GEN_FLUID_CLUSTERS").as_deref() {
-        Err(env::VarError::NotPresent) | Ok("none") => false,
-        Ok("per_dag") => true,
-        other => panic!("RD_GEN_FLUID_CLUSTERS={other:?} is neither none nor per_dag"),
+        Err(env::VarError::NotPresent) | Ok("none") => Clusters::None,
+        Ok("per_dag") => Clusters::PerDag,
+        Ok("grouped") => Clusters::Grouped,
+        other => panic!("RD_GEN_FLUID_CLUSTERS={other:?} is none of none, per_dag and grouped"),
+    }
+}
+
+/// `RD_GEN_FLUID_SLACK_US`: the most microseconds each DAG is planned to
+/// finish before its deadline (0 if unset), or `max` for as many as its CPUs
+/// allow (`fluid_offline::Options::max_slack`).
+fn max_slack_from_env() -> Duration {
+    println!("cargo:rerun-if-env-changed=RD_GEN_FLUID_SLACK_US");
+    match env::var("RD_GEN_FLUID_SLACK_US").as_deref() {
+        Err(env::VarError::NotPresent) => Duration::ZERO,
+        Ok("max") => Duration::MAX,
+        Ok(us) if us.parse::<u32>().is_ok() => {
+            Duration::from_micros(us.parse().expect("checked above"))
+        }
+        other => panic!(
+            "RD_GEN_FLUID_SLACK_US={other:?} is neither a whole number of microseconds nor max"
+        ),
     }
 }
 
@@ -110,7 +130,12 @@ fn generate_fluid_table(contents: &[String], out_dir: &Path, overhead: &fluid_of
         .unwrap_or(DEFAULT_FLUID_POOL_CPUS);
     let per_node = env::var_os("CARGO_FEATURE_DAGFLUID_NODE").is_some();
     let layout = layout_from_env();
-    let per_dag = clusters_from_env();
+    let options = fluid_offline::Options {
+        per_node,
+        layout,
+        clusters: clusters_from_env(),
+        max_slack: max_slack_from_env(),
+    };
     let units = units_per_sec();
     // Same conversion as `time_unit::convert_duration_f64`.
     let unit = move |v: f64| Duration::try_from_secs_f64(v / units).ok();
@@ -127,16 +152,11 @@ fn generate_fluid_table(contents: &[String], out_dir: &Path, overhead: &fluid_of
             format!("cannot parse the DAG files: {e}")
         ),
         Ok(dags) => {
-            let planned = if per_dag {
-                fluid_offline::plan_clusters(&dags, pool_cpus, per_node, unit, overhead, layout)
-            } else {
-                fluid_offline::plan_offline(&dags, pool_cpus, per_node, unit, overhead, layout)
-            };
-            match planned {
+            match fluid_offline::plan_clusters(&dags, pool_cpus, unit, overhead, &options) {
                 Ok(plan) => {
-                    let fluid_offline::OfflinePlan {
-                        admitted, table, ..
-                    } = &plan;
+                    // All of them, or there is no plan.
+                    let admitted: Vec<usize> = (0..dags.len()).collect();
+                    let table = &plan.table;
                     let entries: usize = table
                         .spans
                         .iter()
@@ -162,12 +182,25 @@ fn generate_fluid_table(contents: &[String], out_dir: &Path, overhead: &fluid_of
                     code.push_str(&format!(
                         "pub(crate) static FLUID_TABLE_RESULT: {result_type} = Ok((&FLUID_TABLE, &{admitted:?}));\n"
                     ));
-                    if per_dag && plan.clusters.is_empty() {
+                    let asked = options.clusters != Clusters::None;
+                    if asked && plan.clusters.is_empty() {
                         println!(
                             "cargo:warning=DAG-Fluid clusters: they do not fit into {pool_cpus} CPUs, all DAGs share the pool"
                         );
-                    } else if per_dag {
-                        println!("cargo:warning=DAG-Fluid clusters: {:?} CPUs", plan.clusters);
+                    } else if asked {
+                        let clusters: Vec<String> = plan
+                            .clusters
+                            .iter()
+                            .map(|c| format!("{} CPUs for DAG files {:?}", c.cpus, c.dags))
+                            .collect();
+                        println!("cargo:warning=DAG-Fluid clusters: {}", clusters.join(", "));
+                    }
+                    if !options.max_slack.is_zero() {
+                        let slack: Vec<u128> =
+                            plan.charges.iter().map(|c| c.slack.as_micros()).collect();
+                        println!(
+                            "cargo:warning=DAG-Fluid slack before each deadline: {slack:?} us"
+                        );
                     }
                     charges = plan.charges;
                     clusters = plan.clusters;
@@ -201,14 +234,19 @@ fn generate_fluid_table(contents: &[String], out_dir: &Path, overhead: &fluid_of
     );
     for charge in &charges {
         generated.push_str(&format!(
-            "    fluid_offline::SlotCharge {{ parallel: {}, per_segment: &{:?} }},\n",
-            charge.parallel, charge.per_segment
+            "    fluid_offline::SlotCharge {{ parallel: {}, per_segment: &{:?}, \
+             slack: core::time::Duration::from_nanos({}) }},\n",
+            charge.parallel,
+            charge.per_segment,
+            charge.slack.as_nanos()
         ));
     }
     generated.push_str("];\n");
-    generated.push_str(&format!(
-        "pub(crate) static FLUID_CLUSTERS: &[usize] = &{clusters:?};\n"
-    ));
+    generated.push_str("pub(crate) static FLUID_CLUSTERS: &[(usize, &[usize])] = &[");
+    for cluster in &clusters {
+        generated.push_str(&format!("({}, &{:?}), ", cluster.cpus, cluster.dags));
+    }
+    generated.push_str("];\n");
     fs::write(out_dir.join("fluid_table.rs"), generated)
         .expect("failed to write generated fluid_table.rs");
 }
@@ -311,8 +349,10 @@ fn main() {
                 "RD_GEN_FLUID_*_US need the offline table, which dagfluid_event does not use"
             );
             assert!(
-                layout_from_env() == Layout::Wrap && !clusters_from_env(),
-                "RD_GEN_FLUID_LAYOUT and RD_GEN_FLUID_CLUSTERS need the offline table, which dagfluid_event does not use"
+                layout_from_env() == Layout::Wrap
+                    && clusters_from_env() == Clusters::None
+                    && max_slack_from_env().is_zero(),
+                "RD_GEN_FLUID_LAYOUT, RD_GEN_FLUID_CLUSTERS and RD_GEN_FLUID_SLACK_US need the offline table, which dagfluid_event does not use"
             );
         }
     }

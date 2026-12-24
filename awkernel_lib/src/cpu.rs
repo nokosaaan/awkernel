@@ -1,6 +1,6 @@
 use crate::arch::ArchImpl;
 use core::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -72,6 +72,48 @@ pub unsafe fn set_num_cpu(num_cpu: usize) {
 #[inline(always)]
 pub fn num_cpu() -> usize {
     NUM_CPU.load(Ordering::Relaxed)
+}
+
+/// The kind of a core on a hybrid processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreKind {
+    Performance,
+    Efficiency,
+}
+
+const CORE_KIND_UNKNOWN: u8 = 0;
+const CORE_KIND_PERFORMANCE: u8 = 1;
+const CORE_KIND_EFFICIENCY: u8 = 2;
+
+static CORE_KINDS: [AtomicU8; NUM_MAX_CPU] =
+    [const { AtomicU8::new(CORE_KIND_UNKNOWN) }; NUM_MAX_CPU];
+
+/// Record which kind of core the calling CPU is, for [`core_kind`]. Each CPU
+/// calls it once while booting: only the CPU itself can read its kind.
+pub fn record_core_kind() {
+    #[cfg(all(target_arch = "x86_64", feature = "x86"))]
+    if let Some(core_type) =
+        crate::arch::x86_64::cpuid::core_type::try_read().and_then(|info| info.core_type())
+    {
+        let kind = if core_type.is_ecore() {
+            CORE_KIND_EFFICIENCY
+        } else {
+            CORE_KIND_PERFORMANCE
+        };
+        if let Some(slot) = CORE_KINDS.get(cpu_id()) {
+            slot.store(kind, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The kind of core `cpu_id` is; `None` if the processor does not tell (not
+/// hybrid, or not x86) or the CPU has not called [`record_core_kind`].
+pub fn core_kind(cpu_id: usize) -> Option<CoreKind> {
+    match CORE_KINDS.get(cpu_id)?.load(Ordering::Relaxed) {
+        CORE_KIND_PERFORMANCE => Some(CoreKind::Performance),
+        CORE_KIND_EFFICIENCY => Some(CoreKind::Efficiency),
+        _ => None,
+    }
 }
 
 /// Verify the CPU count invariant during kernel initialization.

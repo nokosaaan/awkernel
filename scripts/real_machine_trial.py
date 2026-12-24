@@ -79,6 +79,7 @@ ALGO_FEATURES = {
     "laxity": "rd_gen_laxity",
     "dagfluid": "rd_gen_dagfluid",
     "dagfluid_node": "rd_gen_dagfluid_node",
+    "dagfluid_delay": "rd_gen_dagfluid_node",
     "dagfluid_event": "rd_gen_dagfluid_event",
 }
 
@@ -86,17 +87,20 @@ ALGO_FEATURES = {
 # planned for a fixed number of DAG-pool CPUs, and the kernel refuses (runs
 # no DAG) when that differs from the target's actual pool. The build gets
 # it as RD_GEN_FLUID_POOL_CPUS (see resolve_fluid_pool_cpus).
-FLUID_TABLE_ALGORITHMS = {"dagfluid", "dagfluid_node"}
+FLUID_TABLE_ALGORITHMS = {"dagfluid", "dagfluid_node", "dagfluid_delay"}
 
 # The offline verdict for each algorithm in a theory_vs_reality.rs record
-# (tried in order; None: no offline test, e.g. Laxity). All DAG-Fluid
-# variants share DAG-Fluid's one admission test.
+# (tried in order; None: no admission test, i.e. Laxity: it boots every set.
+# The manifest's gedf_accepted is only for the analysis). The DAG-Fluid
+# variants share DAG-Fluid's one admission test, except dagfluid_delay, whose
+# plan also has to fit the run-time delays.
 OFFLINE_VERDICT_KEYS = {
     "federated": ("accepted", "federated_accepted"),
     "vfed": ("vfed_accepted",),
     "laxity": None,
     "dagfluid": ("dag_fluid_accepted",),
     "dagfluid_node": ("dag_fluid_accepted",),
+    "dagfluid_delay": ("dag_fluid_delay_accepted",),
     "dagfluid_event": ("dag_fluid_accepted",),
 }
 
@@ -448,6 +452,9 @@ ONE_SHOT_TIMER_FEATURE = "fully_one_shot_timer"
 # algorithms: the other policies have no DAG-Fluid pool.
 IDLE_POLL_FEATURE = "rd_gen_dagfluid_idle_poll"
 
+# Only CPUs 1 to this many run DAGs (`awkernel_async_lib::scheduler::pool`).
+DAG_POOL_ENV = "AWKERNEL_DAG_POOL_CPUS"
+
 # Measurement: every trial is built with the perf report and the timeline
 # (`perf_timeline`, which implies `perf_report`). The primary CPU records
 # for AWKERNEL_PERF_SECS from AWKERNEL_PERF_DELAY_SECS after boot, then
@@ -468,15 +475,55 @@ FLUID_OVERHEAD_ENV = {
 # wrap = DP-Wrap in a fixed order, keep_cpu = stay on the same CPU.
 FLUID_LAYOUT_ENV = "RD_GEN_FLUID_LAYOUT"
 FLUID_LAYOUTS = ("wrap", "keep_cpu")
-# none = all DAGs share the pool, per_dag = each DAG gets CPUs of its own.
+# none = all DAGs share the pool, per_dag = each DAG gets CPUs of its own,
+# grouped = as per_dag, but DAGs share a cluster where per_dag does not fit.
 FLUID_CLUSTERS_ENV = "RD_GEN_FLUID_CLUSTERS"
-FLUID_CLUSTERS = ("none", "per_dag")
+FLUID_CLUSTERS = ("none", "per_dag", "grouped")
+# How early each DAG is planned to finish, at most (microseconds or "max").
+FLUID_SLACK_ENV = "RD_GEN_FLUID_SLACK_US"
+
+FLUID_OPTIONS = (*FLUID_OVERHEAD_ENV, "fluid_layout", "fluid_clusters", "fluid_slack_us")
+# What build.rs does without any option.
+FLUID_UNSET = {"fluid_edge_us": 0.0, "fluid_node_us": 0.0, "fluid_slot_us": 0.0,
+               "fluid_layout": "wrap", "fluid_clusters": "none", "fluid_slack_us": "0"}
+# DAG-Fluid as published admits (no delays, one pool), with everything that
+# lowers misses without changing that: threads stay on their CPU inside each
+# deadline partition, and spare capacity ends each DAG up to 10 ms early. Up to
+# 10 ms, late nodes still find a free slot at once up to u_norm 0.6 (calculated
+# for S1, 2026-12-24); planning as early as possible makes them wait.
+FLUID_PLAIN = {**FLUID_UNSET, "fluid_layout": "keep_cpu", "fluid_slack_us": "10000"}
+# dagfluid_delay: the delays come from the manifest or the command line.
+FLUID_DELAY = {**FLUID_UNSET, "fluid_layout": "keep_cpu", "fluid_clusters": "per_dag", "fluid_slack_us": "2000"}
+# Options that decide which task sets dagfluid_delay accepts.
+FLUID_VERDICT_OPTIONS = (*FLUID_OVERHEAD_ENV, "fluid_layout", "fluid_clusters")
+
+
+def fluid_options(args, algorithm):
+    """The table options (FLUID_OPTIONS) `algorithm` is built with; None for
+    algorithms without a table. Options on the command line go to
+    dagfluid_delay if it is listed, else to every table algorithm, which then
+    starts from FLUID_UNSET instead of FLUID_PLAIN."""
+    if algorithm not in FLUID_TABLE_ALGORITHMS:
+        return None
+    given = {name: getattr(args, name) for name in FLUID_OPTIONS if getattr(args, name) is not None}
+    if algorithm == "dagfluid_delay":
+        return {**FLUID_DELAY, **(args.manifest_fluid_delay or {}), **given}
+    if not given or "dagfluid_delay" in args.algorithms:
+        return dict(FLUID_PLAIN)
+    return {**FLUID_UNSET, **given}
+
+
+def slack_us(text):
+    """argparse type of --fluid-slack-us, as build.rs reads it."""
+    if text == "max" or (text.isascii() and text.isdigit() and int(text) < 2**32):
+        return text
+    raise argparse.ArgumentTypeError(f"{text!r} is neither a whole number of microseconds nor max")
 
 
 def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_disable=True, fix_freq=True,
               fluid_pool_cpus=None, exec_mode=DEFAULT_EXEC_MODE, one_shot_timer=False, idle_poll=False,
               perf_delay_secs=DEFAULT_PERF_DELAY_SECS, perf_secs=DEFAULT_PERF_SECS, fluid_overhead=None,
-              fluid_layout=None, fluid_clusters=None):
+              fluid_layout=None, fluid_clusters=None, fluid_slack=None, dag_pool_cpus=None):
     make_args = ["make", "x86_64", "RELEASE=1"]
     features = [MEASURE_FEATURE]
     algo_feature = ALGO_FEATURES[algorithm]
@@ -507,6 +554,10 @@ def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_dis
     }
     env_desc = (f"RD_GEN_DAGS_DIR={staging_dir} AWKERNEL_PERF_DELAY_SECS={perf_delay_secs} "
                 f"AWKERNEL_PERF_SECS={perf_secs}")
+    env.pop(DAG_POOL_ENV, None)
+    if dag_pool_cpus is not None:
+        env[DAG_POOL_ENV] = str(dag_pool_cpus)
+        env_desc += f" {DAG_POOL_ENV}={dag_pool_cpus}"
     if fluid_pool_cpus is not None:
         env["RD_GEN_FLUID_POOL_CPUS"] = str(fluid_pool_cpus)
         env_desc += f" RD_GEN_FLUID_POOL_CPUS={fluid_pool_cpus}"
@@ -527,6 +578,10 @@ def run_build(awkernel_dir, staging_dir, dry_run, algorithm="federated", smt_dis
     if fluid_clusters is not None:
         env[FLUID_CLUSTERS_ENV] = fluid_clusters
         env_desc += f" {FLUID_CLUSTERS_ENV}={fluid_clusters}"
+    env.pop(FLUID_SLACK_ENV, None)
+    if fluid_slack is not None:
+        env[FLUID_SLACK_ENV] = fluid_slack
+        env_desc += f" {FLUID_SLACK_ENV}={fluid_slack}"
     print(f"[build] {env_desc} {' '.join(make_args)}")
     if dry_run:
         return
@@ -684,17 +739,16 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
           f"exec_mode={args.exec_mode}, timer={'one-shot' if args.one_shot_timer else 'periodic'}, idle={'poll' if args.idle_poll else 'hlt'}) ---")
 
     fluid_pool_cpus = resolve_fluid_pool_cpus(args, algorithm, trial_record)
-    fluid_overhead = (
-        {name: getattr(args, name) for name in FLUID_OVERHEAD_ENV}
-        if algorithm in FLUID_TABLE_ALGORITHMS else None
-    )
-    fluid_layout = args.fluid_layout if algorithm in FLUID_TABLE_ALGORITHMS else None
-    fluid_clusters = args.fluid_clusters if algorithm in FLUID_TABLE_ALGORITHMS else None
+    fluid = fluid_options(args, algorithm)
+    fluid_overhead = {name: fluid[name] for name in FLUID_OVERHEAD_ENV} if fluid else None
+    fluid_layout = fluid["fluid_layout"] if fluid else None
+    fluid_clusters = fluid["fluid_clusters"] if fluid else None
+    fluid_slack = fluid["fluid_slack_us"] if fluid else None
     run_build(
         args.awkernel_dir, args.staging_dir, args.dry_run, algorithm, args.smt_disable, args.fix_freq,
         fluid_pool_cpus, args.exec_mode, args.one_shot_timer, args.idle_poll,
         args.perf_delay_secs, args.perf_secs, fluid_overhead, fluid_layout,
-        fluid_clusters,
+        fluid_clusters, fluid_slack, args.dag_pool_cpus,
     )
 
     log_path = args.log_dir / f"{args.log_prefix}{batch_id}_{algorithm}.log"
@@ -724,6 +778,8 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
         "dag_selection_batch": batch_id,
         "algorithm": algorithm,
         "smt_disable": args.smt_disable,
+        # None: every worker CPU but the regular-pool one.
+        "dag_pool_cpus": args.dag_pool_cpus,
         "fix_freq": args.fix_freq,
         "exec_mode": args.exec_mode,
         "timer_mode": "one-shot" if args.one_shot_timer else "periodic",
@@ -734,6 +790,7 @@ def run_trial_for_algorithm(args, state, boot_cache_path, batch_id, algorithm, s
         "fluid_overhead_us": fluid_overhead,
         "fluid_layout": fluid_layout,
         "fluid_clusters": fluid_clusters,
+        "fluid_slack_us": fluid_slack,
         "perf_delay_secs": args.perf_delay_secs,
         "perf_secs": args.perf_secs,
         **selection_info,
@@ -812,11 +869,18 @@ def run_trial(args, state, boot_cache_path, trials_jsonl):
         print(f"[dag] selected {dag_src.name}")
         selection_info = {"dag_file": dag_src.name, "dag_pool_path": str(dag_src)}
 
-    for i, algorithm in enumerate(args.algorithms):
+    algorithms = args.algorithms
+    if trial_record is not None and not args.include_rejected:
+        # Each algorithm only runs sets it accepts itself.
+        algorithms = [a for a in algorithms if offline_verdict(trial_record, a) is not False]
+        skipped = [a for a in args.algorithms if a not in algorithms]
+        if skipped:
+            print(f"[dag] rejected offline, not booted: {', '.join(skipped)}")
+    for i, algorithm in enumerate(algorithms):
         run_trial_for_algorithm(
             args, state, boot_cache_path, batch_id, algorithm, selection_info, trial_record,
         )
-        is_last = i == len(args.algorithms) - 1
+        is_last = i == len(algorithms) - 1
         if not args.dry_run and not is_last and args.trial_interval_secs > 0:
             print(f"[wait] pausing {args.trial_interval_secs}s before the next algorithm")
             time.sleep(args.trial_interval_secs)
@@ -838,7 +902,10 @@ def parse_args():
                         "(default: federated). Each DAG selection is built and booted once per "
                         "algorithm listed here, in order, before moving on to the next selection "
                         "-- so --trials N means N DAG selections, not N real-machine runs; the "
-                        "actual run count is N * len(algorithms)")
+                        "actual run count is N * len(algorithms), less the sets an algorithm "
+                        "rejects offline (--trials-jsonl, unless --include-rejected). "
+                        "dagfluid_node: DAG-Fluid without delays on one pool; dagfluid_delay: with "
+                        "the delays and clusters the manifest was judged with")
     p.add_argument("--host", default="192.168.10.10")
     p.add_argument("--user", default="awkernel")
     p.add_argument("--target-os", choices=["windows", "linux"], default="windows",
@@ -902,19 +969,32 @@ def parse_args():
         ("node", "per node and job: CPU time beyond its execution time, plus handing the CPU over to it"),
         ("slot", "per slot: from its scheduled start until its node runs"),
     ):
-        p.add_argument(f"--fluid-{term}-us", type=float, default=0.0, metavar="US",
-                       help=f"dagfluid/dagfluid_node only: microseconds the build-time switch table leaves "
-                            f"room for, {what} (RD_GEN_FLUID_{term.upper()}_US; default: 0). Give trials "
-                            f"with an overhead their own --log-dir")
-    p.add_argument("--fluid-layout", choices=FLUID_LAYOUTS, default="wrap",
+        p.add_argument(f"--fluid-{term}-us", type=float, default=None, metavar="US",
+                       help=f"dagfluid* with a table only: microseconds the build-time switch table leaves "
+                            f"room for, {what} (RD_GEN_FLUID_{term.upper()}_US). Default: the manifest's for "
+                            f"dagfluid_delay, else 0. All --fluid-* options but --fluid-pool-cpus go to "
+                            f"dagfluid_delay if it is listed; dagfluid/dagfluid_node then keep their defaults")
+    p.add_argument("--fluid-layout", choices=FLUID_LAYOUTS, default=None,
                    help="dagfluid/dagfluid_node only: where the build-time switch table puts the threads of "
                         "each deadline partition. wrap: DP-Wrap in a fixed order; keep_cpu: a thread stays on "
-                        "its CPU where possible, for fewer switches (same admission test). Give keep_cpu "
-                        "trials their own --log-dir")
-    p.add_argument("--fluid-clusters", choices=FLUID_CLUSTERS, default="none",
+                        "its CPU where possible, for fewer switches (same admission test). Default: "
+                        "keep_cpu; wrap if another --fluid-* option is given for dagfluid/dagfluid_node")
+    p.add_argument("--fluid-clusters", choices=FLUID_CLUSTERS, default=None,
                    help="dagfluid/dagfluid_node only: per_dag gives each DAG CPUs of its own and runs DAG-Fluid "
-                        "inside them; if they do not fit into the pool, the DAGs share it as with none (the build "
-                        "and the kernel log say which). Give per_dag trials their own --log-dir")
+                        "inside them; grouped does the same, but lets DAGs share a cluster where per_dag does not "
+                        "fit into the pool. If that does not fit either, the DAGs share the pool as with none "
+                        "(the build and the kernel log say which). Default: the manifest's for dagfluid_delay, "
+                        "else none")
+    p.add_argument("--fluid-slack-us", type=slack_us, default=None, metavar="US|max",
+                   help="dagfluid/dagfluid_node only: plan each DAG to finish up to this many microseconds before "
+                        "its deadline, as far as its CPUs allow; max: as early as possible. No task set is rejected "
+                        "for it, and misses are still judged by the deadline itself (RD_GEN_FLUID_SLACK_US). "
+                        "Default: 2000 for dagfluid_delay, 10000 for dagfluid/dagfluid_node; 0 if another "
+                        "--fluid-* option is given for the latter two")
+    p.add_argument("--dag-pool-cpus", type=int, default=None,
+                   help="run DAGs on CPUs 1 to this many only (AWKERNEL_DAG_POOL_CPUS); the other workers but "
+                        "the regular-pool CPU stay idle. Default: 7, the P-cores, for an S2 manifest, else all "
+                        "workers but the regular-pool CPU")
     p.add_argument("--no-smt-disable", action="store_true",
                     help="build without the kernel's smt_disable feature, i.e. leave HT sibling "
                          "APs woken (default: smt_disable is on -- the target's BIOS has no HT "
@@ -940,8 +1020,11 @@ def parse_args():
     args = p.parse_args()
     args.smt_disable = not args.no_smt_disable
     args.fix_freq = not args.no_fix_freq
+    args.manifest_fluid_delay = None
     if args.trials_jsonl is not None:
         apply_manifest_config(p, args)
+    if args.dag_pool_cpus is not None and args.dag_pool_cpus < 1:
+        p.error("--dag-pool-cpus: must be at least 1")
     if args.log_dir is None:
         # One directory per execution mode and timer mode, so analyze_trials.py
         # never mixes them.
@@ -964,33 +1047,52 @@ def parse_args():
     if args.fluid_pool_cpus is not None and args.fluid_pool_cpus < 1:
         p.error("--fluid-pool-cpus: must be at least 1")
     overheads = [getattr(args, name) for name in FLUID_OVERHEAD_ENV]
-    if not all(0 <= us <= 1_000_000 for us in overheads):
+    if not all(0 <= us <= 1_000_000 for us in overheads if us is not None):
         p.error("--fluid-edge-us/--fluid-node-us/--fluid-slot-us: must be 0 to 1000000")
-    if any(overheads) and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms):
-        p.error("--fluid-*-us need --algorithms dagfluid and/or dagfluid_node")
-    if args.fluid_layout != "wrap" and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms):
-        p.error("--fluid-layout needs --algorithms dagfluid and/or dagfluid_node")
-    if args.fluid_clusters != "none" and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms):
-        p.error("--fluid-clusters needs --algorithms dagfluid and/or dagfluid_node")
+    if (any(getattr(args, name) is not None for name in FLUID_OPTIONS)
+            and not FLUID_TABLE_ALGORITHMS.intersection(args.algorithms)):
+        p.error(f"--fluid-* options need one of --algorithms {', '.join(sorted(FLUID_TABLE_ALGORITHMS))}")
+    if "dagfluid_delay" in args.algorithms:
+        options = fluid_options(args, "dagfluid_delay")
+        if not any(options[name] for name in FLUID_OVERHEAD_ENV):
+            p.error("--algorithms dagfluid_delay: no delays; draw the manifest with theory_vs_reality "
+                    "--fluid-delay, or give --fluid-edge-us/--fluid-node-us/--fluid-slot-us")
+        if args.trials_jsonl is not None and not args.include_rejected:
+            judged = args.manifest_fluid_delay
+            if judged is None:
+                p.error("--algorithms dagfluid_delay: the manifest has no verdict with delays; draw it with "
+                        "theory_vs_reality --fluid-delay, or pass --include-rejected")
+            differing = [n for n in FLUID_VERDICT_OPTIONS if options[n] != judged[n]]
+            if differing:
+                p.error(f"--algorithms dagfluid_delay: {', '.join(differing)} differ from what the manifest "
+                        "was judged with; draw a new manifest, or pass --include-rejected")
     if (args.trials_jsonl is None and args.fluid_pool_cpus is None
             and FLUID_TABLE_ALGORITHMS.intersection(args.algorithms)):
-        p.error("--algorithms dagfluid/dagfluid_node without --trials-jsonl needs --fluid-pool-cpus")
+        p.error("--algorithms dagfluid/dagfluid_node/dagfluid_delay without --trials-jsonl needs --fluid-pool-cpus")
     return args
 
 
 def apply_manifest_config(parser, args):
     """Match the build to the evaluation configuration theory_vs_reality.rs
     recorded in `<manifest>.params.json` (`config`, `smt_disable`): S0 (HT on)
-    builds without smt_disable, S1 with it, and S2 (P-cores only) is refused
-    because the kernel cannot boot P-cores only yet. Manifests without the
-    record (older ones, or command-line runs) keep the flags as given."""
+    builds without smt_disable, S1 with it, and S2 with it and the DAG pool on
+    the P-cores only (the first real_cores workers). Also read the delays the
+    dagfluid_delay verdicts were made with (`fluid_delay`). Manifests without a
+    record keep the flags as given."""
     params_path = Path(str(args.trials_jsonl.expanduser()) + ".params.json")
     if not params_path.exists():
         return
     params = load_json(params_path, {})
     config = params.get("config")
-    if config == "S2-Ponly":
-        parser.error(f"{params_path}: configuration S2 (P-cores only) is not implemented in the kernel yet")
+    delay = params.get("fluid_delay")
+    if delay:
+        args.manifest_fluid_delay = {
+            **{name: float(delay[name.removeprefix("fluid_")]) for name in FLUID_OVERHEAD_ENV},
+            "fluid_layout": delay["layout"],
+            "fluid_clusters": delay["clusters"],
+        }
+    if config == "S2-Ponly" and args.dag_pool_cpus is None:
+        args.dag_pool_cpus = int(params["real_cores"])
     want = params.get("smt_disable")
     if want is None:
         return
@@ -998,7 +1100,7 @@ def apply_manifest_config(parser, args):
         parser.error(f"{params_path}: configuration {config} needs smt_disable, but --no-smt-disable was given")
     args.smt_disable = bool(want)
     print(f"[config] {config} (from {params_path.name}): smt_disable={args.smt_disable}, "
-          f"real_cores={params.get('real_cores')}")
+          f"real_cores={params.get('real_cores')}, dag_pool_cpus={args.dag_pool_cpus or 'all'}")
 
 
 def check_pxe_server():

@@ -143,7 +143,9 @@ pub struct DagJobEvent {
     pub observed_ns: u64,
 }
 
-pub const DAG_EV_CAP: usize = 4096;
+/// Per CPU. Ten seconds of short-period DAGs took up to 7000 records on one CPU
+/// (2026-12), and a dropped record hides whether a job finished.
+pub const DAG_EV_CAP: usize = 16384;
 pub const DAG_EV_RELEASE: u8 = 0;
 pub const DAG_EV_NODE_DONE: u8 = 1;
 

@@ -5,5 +5,6 @@
 
 pub mod dag_fluid;
 pub mod federated;
+pub mod gedf;
 pub mod sfs;
 pub mod vfed;

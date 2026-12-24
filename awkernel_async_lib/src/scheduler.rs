@@ -29,7 +29,7 @@ pub(crate) mod mixed_vp;
 pub(super) mod panicked;
 pub(crate) mod passive_vp;
 pub(crate) mod pool;
-pub use pool::global_dag_cpu_set;
+pub use pool::{check_dag_pool, global_dag_cpu_set};
 mod prioritized_fifo;
 mod prioritized_rr;
 

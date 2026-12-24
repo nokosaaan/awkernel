@@ -24,7 +24,7 @@ use awkernel_async_lib::dag_sched::{
     precondition::{self, Policy},
     resource::UTILIZATION_SCALE,
 };
-use core::time::Duration;
+use core::{borrow::Borrow, time::Duration};
 
 /// `dag_data`'s node ids in ascending order: [`DagGraph`] index `v` of
 /// [`dag_graph`]'s output is node `sorted_node_ids(dag_data)[v]`.
@@ -92,9 +92,10 @@ impl Overhead {
     };
 }
 
-/// How many slot starts ([`Overhead::slot`]) one DAG's plan is charged for.
-/// The number depends on the finished table, which depends on the charge, so
-/// [`plan_offline`] determines it, and the kernel is given the result.
+/// How many slot starts ([`Overhead::slot`]) one DAG's plan is charged for,
+/// and how early it ends. The number of slots depends on the finished table,
+/// which depends on the charge, so [`plan_offline`] determines it, and the
+/// kernel is given the result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SlotCharge<'a> {
     /// Plan the DAG as `τ_paral` even if `C <= D*` (it was when its slots
@@ -102,6 +103,9 @@ pub(crate) struct SlotCharge<'a> {
     pub(crate) parallel: bool,
     /// Slots per thread of each segment, in one job (missing: 0).
     pub(crate) per_segment: &'a [u32],
+    /// Plan the DAG for a relative deadline this much before its own (see
+    /// [`Options::max_slack`]).
+    pub(crate) slack: Duration,
 }
 
 /// One DAG prepared for DAG-Fluid: its required capacity and its job
@@ -133,7 +137,8 @@ pub(crate) struct FluidDag {
 /// every WCET grows by `overhead.node`, a successor starts `overhead.edge`
 /// after its predecessors (`τ_paral`), and every thread of a segment grows by
 /// `overhead.slot` per slot it is charged for. `C`, `L` and the class follow
-/// from the grown values. The returned `metrics` are the DAG's own.
+/// from the grown values, and `D*` from the deadline less `charge.slack`. The
+/// returned `metrics` are the DAG's own.
 pub(crate) fn fluid_dag(
     dag_data: &DagData,
     unit: impl Fn(f64) -> Option<Duration>,
@@ -156,11 +161,11 @@ pub(crate) fn fluid_dag(
     let metrics =
         DagMetrics::from_static(stats.volume, stats.critical_path, period, relative_deadline);
 
-    // Overheads are far below the YAML's time unit: compute in nanoseconds
-    // then, and in the unit itself (as without overheads) otherwise.
+    // Overheads and slack are far below the YAML's time unit: compute in
+    // nanoseconds then, and in the unit itself (as without them) otherwise.
     let nanos =
         |d: Duration| u64::try_from(d.as_nanos()).map_err(|_| FluidDagError::InvalidDuration);
-    let scale = if *overhead == Overhead::ZERO {
+    let scale = if *overhead == Overhead::ZERO && charge.slack.is_zero() {
         1
     } else {
         nanos(unit(1.0).ok_or(FluidDagError::InvalidDuration)?)?
@@ -191,7 +196,10 @@ pub(crate) fn fluid_dag(
         })
         .ok_or(FluidDagError::InvalidDuration)?;
     let period_scaled = scaled(period)?;
-    let deadline_scaled = scaled(relative_deadline)?;
+    let deadline_scaled = scaled(relative_deadline)?
+        .checked_sub(nanos(charge.slack)?)
+        .filter(|&deadline| deadline > 0)
+        .ok_or(FluidDagError::Infeasible)?;
     let node_ids = sorted_node_ids(dag_data);
 
     // `D*` depends on `L` only for arbitrary deadlines (Table 1).
@@ -311,43 +319,41 @@ pub(crate) fn scaled_capacity(required: f64) -> u64 {
     (required.max(0.0) * UTILIZATION_SCALE as f64) as u64
 }
 
-/// The DAGs [`admit_offline`] admitted.
+/// One DAG [`admit_offline`] admitted.
 struct AdmittedDag {
-    /// Index in the task set.
-    index: usize,
     is_seq: bool,
     offline: OfflineDag,
 }
 
 /// The offline counterpart of `build_dag`'s DAG-Fluid admission: admit
 /// `dags` in order against `pool_cpus` shared cores, with the same
-/// precondition, capacity test and rounding as the kernel. `charges` is
+/// precondition, capacity test and rounding as the kernel. The task set is
+/// admitted as a whole: the first DAG that is not rejects it. `charges` is
 /// indexed like `dags`.
 fn admit_offline(
-    dags: &[DagData],
+    dags: &[impl Borrow<DagData>],
     pool_cpus: usize,
     unit: impl Fn(f64) -> Option<Duration> + Copy,
     overhead: &Overhead,
     charges: &[OwnedCharge],
-) -> Vec<AdmittedDag> {
+) -> Result<Vec<AdmittedDag>, PlanError> {
     let capacity = (pool_cpus as u64).saturating_mul(UTILIZATION_SCALE);
     let mut committed: u64 = 0;
-    let mut admitted = Vec::new();
+    let mut admitted = Vec::with_capacity(dags.len());
     for (index, dag_data) in dags.iter().enumerate() {
+        let rejected = PlanError::NotAdmitted { dag: index };
         let charge = charges.get(index).map(OwnedCharge::get).unwrap_or_default();
-        let Ok(dag) = fluid_dag(dag_data, unit, overhead, charge) else {
-            continue;
+        let Ok(dag) = fluid_dag(dag_data.borrow(), unit, overhead, charge) else {
+            return Err(rejected);
         };
         if precondition::check(Policy::DagFluid, index as u32, &dag.metrics).is_err() {
-            continue;
+            return Err(rejected);
         }
-        let additional = scaled_capacity(dag.required);
-        if committed.saturating_add(additional) > capacity {
-            continue;
+        committed = committed.saturating_add(scaled_capacity(dag.required));
+        if committed > capacity {
+            return Err(rejected);
         }
-        committed += additional;
         admitted.push(AdmittedDag {
-            index,
             is_seq: dag.is_seq,
             offline: OfflineDag {
                 period: dag.period,
@@ -356,7 +362,7 @@ fn admit_offline(
             },
         });
     }
-    admitted
+    Ok(admitted)
 }
 
 /// A [`SlotCharge`] that owns its counts.
@@ -364,6 +370,7 @@ fn admit_offline(
 pub(crate) struct OwnedCharge {
     pub(crate) parallel: bool,
     pub(crate) per_segment: Vec<u32>,
+    pub(crate) slack: Duration,
 }
 
 impl OwnedCharge {
@@ -371,6 +378,7 @@ impl OwnedCharge {
         SlotCharge {
             parallel: self.parallel,
             per_segment: &self.per_segment,
+            slack: self.slack,
         }
     }
 
@@ -382,6 +390,7 @@ impl OwnedCharge {
             *self = Self {
                 parallel: true,
                 per_segment: Vec::new(),
+                slack: self.slack,
             };
         }
         self.per_segment
@@ -397,24 +406,33 @@ impl OwnedCharge {
     }
 }
 
+/// CPUs that run only `dags` (task set indices, ascending).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cluster {
+    pub(crate) cpus: usize,
+    pub(crate) dags: Vec<usize>,
+}
+
 /// A whole task set planned offline ([`plan_offline`]).
 pub(crate) struct OfflinePlan {
-    /// Indices of the admitted DAGs.
-    pub(crate) admitted: Vec<usize>,
-    /// What each DAG of the task set (admitted or not) was charged; the
-    /// kernel must prepare the DAGs with the same.
+    /// What each DAG of the task set was charged; the kernel must prepare
+    /// the DAGs with the same.
     pub(crate) charges: Vec<OwnedCharge>,
     pub(crate) table: BuiltTable,
     /// How many tables were built (the most for one DAG with clusters).
     pub(crate) rounds: usize,
-    /// CPUs of each admitted DAG's own cluster, in pool order; empty if all
-    /// DAGs share the pool.
-    pub(crate) clusters: Vec<usize>,
+    /// The clusters in pool order; empty if all DAGs share the pool.
+    pub(crate) clusters: Vec<Cluster>,
 }
 
 /// Why [`plan_offline`] has no plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanError {
+    /// `dag` (task set index) does not fit next to the ones before it, or
+    /// cannot run under DAG-Fluid at all. No DAG of the task set runs then.
+    NotAdmitted {
+        dag: usize,
+    },
     Table(TableError),
     /// More slots than charged in every one of [`MAX_PLAN_ROUNDS`] tables.
     SlotsNotSettled,
@@ -439,29 +457,38 @@ pub(crate) fn plan_offline(
     overhead: &Overhead,
     layout: Layout,
 ) -> Result<OfflinePlan, PlanError> {
-    let mut charges = vec![OwnedCharge::default(); dags.len()];
+    let charges = vec![OwnedCharge::default(); dags.len()];
+    plan_from(charges, dags, pool_cpus, per_node, unit, overhead, layout)
+}
+
+/// [`plan_offline`], starting from `charges` (one per DAG).
+fn plan_from(
+    mut charges: Vec<OwnedCharge>,
+    dags: &[impl Borrow<DagData>],
+    pool_cpus: usize,
+    per_node: bool,
+    unit: impl Fn(f64) -> Option<Duration> + Copy,
+    overhead: &Overhead,
+    layout: Layout,
+) -> Result<OfflinePlan, PlanError> {
     for rounds in 1..=MAX_PLAN_ROUNDS {
-        let admitted = admit_offline(dags, pool_cpus, unit, overhead, &charges);
-        let indices: Vec<usize> = admitted.iter().map(|dag| dag.index).collect();
-        let (is_seq, offline): (Vec<bool>, Vec<OfflineDag>) = admitted
-            .into_iter()
-            .map(|dag| (dag.is_seq, dag.offline))
-            .unzip();
+        let (is_seq, offline): (Vec<bool>, Vec<OfflineDag>) =
+            admit_offline(dags, pool_cpus, unit, overhead, &charges)?
+                .into_iter()
+                .map(|dag| (dag.is_seq, dag.offline))
+                .unzip();
         let table = fluid_table::build_with(&offline, pool_cpus, per_node, layout)
             .map_err(PlanError::Table)?;
 
         let mut raised = false;
         if !overhead.slot.is_zero() {
             let slots = table.slots_per_segment(&offline);
-            for ((&index, is_seq), counted) in indices.iter().zip(is_seq).zip(&slots) {
-                if let Some(charge) = charges.get_mut(index) {
-                    raised |= charge.raise(is_seq, counted);
-                }
+            for ((charge, is_seq), counted) in charges.iter_mut().zip(is_seq).zip(&slots) {
+                raised |= charge.raise(is_seq, counted);
             }
         }
         if !raised {
             return Ok(OfflinePlan {
-                admitted: indices,
                 charges,
                 table,
                 rounds,
@@ -472,48 +499,144 @@ pub(crate) fn plan_offline(
     Err(PlanError::SlotsNotSettled)
 }
 
-/// [`plan_offline`] with a cluster of CPUs for each DAG: the fewest on which
-/// [`plan_offline`] accepts that DAG alone. If the clusters do not fit into
+/// Which DAGs share CPUs (`RD_GEN_FLUID_CLUSTERS`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Clusters {
+    /// All of them share the pool.
+    #[default]
+    None,
+    /// Each has CPUs of its own.
+    PerDag,
+    /// As `PerDag` where that fits into the pool; otherwise some share a
+    /// cluster.
+    Grouped,
+}
+
+/// How [`plan_clusters`] plans a task set. The default is [`plan_offline`]
+/// with [`Layout::Wrap`] and slots per DAG.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Options {
+    pub(crate) per_node: bool,
+    pub(crate) layout: Layout,
+    pub(crate) clusters: Clusters,
+    /// Plan each DAG to finish up to this much before its deadline, as far as
+    /// the CPUs it runs on allow (`RD_GEN_FLUID_SLACK_US`). No task set is
+    /// rejected for it, and no cluster grows. The deadline itself, which
+    /// decides whether a job missed, stays.
+    pub(crate) max_slack: Duration,
+}
+
+/// Most DAGs [`Clusters::Grouped`] looks for groups in: it plans every subset
+/// of them. Larger task sets are planned as with [`Clusters::PerDag`].
+const MAX_GROUPED_DAGS: usize = 10;
+
+/// [`plan_offline`] on clusters of CPUs: each has the fewest CPUs on which
+/// [`plan_offline`] accepts its DAGs. If the clusters do not fit into
 /// `pool_cpus` together, all DAGs share the pool as without clusters, so no
 /// task set is lost.
 ///
 /// Inside its cluster a DAG runs as DAG-Fluid does on that many CPUs, with
-/// the same guarantee, and clusters share no CPU. Only the DAG's own segment
-/// boundaries cut its DPs, which is what saves the switches; the price is
-/// the capacity lost to rounding, less than one CPU per DAG.
+/// the same guarantee, and clusters share no CPU. Only the segment boundaries
+/// of the DAGs in the cluster cut its DPs, which is what saves the switches;
+/// the price is the capacity lost to rounding, less than one CPU per cluster.
 pub(crate) fn plan_clusters(
     dags: &[DagData],
     pool_cpus: usize,
-    per_node: bool,
     unit: impl Fn(f64) -> Option<Duration> + Copy,
     overhead: &Overhead,
-    layout: Layout,
+    options: &Options,
 ) -> Result<OfflinePlan, PlanError> {
-    let shared = || plan_offline(dags, pool_cpus, per_node, unit, overhead, layout);
-    let mut left = pool_cpus;
-    let mut charges = Vec::with_capacity(dags.len());
-    let mut tables = Vec::with_capacity(dags.len());
-    let mut clusters = Vec::with_capacity(dags.len());
-    let mut rounds = 0;
-    for dag in dags {
-        let dag = core::slice::from_ref(dag);
-        let own = (1..=left).find_map(|cpus| {
-            plan_offline(dag, cpus, per_node, unit, overhead, layout)
-                .ok()
-                .filter(|plan| plan.admitted.len() == 1)
-        });
-        let Some(own) = own else {
+    let Options {
+        per_node, layout, ..
+    } = *options;
+    // The plan of `members` alone on `cpus` CPUs.
+    let plan = |members: &[&DagData], charges: Vec<OwnedCharge>, cpus: usize| {
+        plan_from(charges, members, cpus, per_node, unit, overhead, layout).ok()
+    };
+    let tightened = |members: &[&DagData], loose: OfflinePlan| {
+        let cpus = loose.table.cpus;
+        with_slack(loose, members.len(), options.max_slack, |charges| {
+            plan(members, charges, cpus)
+        })
+    };
+    let all: Vec<&DagData> = dags.iter().collect();
+    let shared = || {
+        plan_offline(dags, pool_cpus, per_node, unit, overhead, layout)
+            .map(|loose| tightened(&all, loose))
+    };
+    let fewest = |members: &[&DagData], cpus: core::ops::RangeInclusive<usize>| {
+        cpus.into_iter()
+            .find_map(|cpus| plan(members, vec![OwnedCharge::default(); members.len()], cpus))
+    };
+
+    if options.clusters == Clusters::None {
+        return shared();
+    }
+    let mut parts: Vec<(Vec<usize>, OfflinePlan)> = Vec::with_capacity(dags.len());
+    for (index, &dag) in all.iter().enumerate() {
+        let Some(own) = fewest(&[dag], 1..=pool_cpus) else {
             return shared();
         };
-        left -= own.table.cpus; // at most `left`
-        rounds = rounds.max(own.rounds);
-        clusters.push(own.table.cpus);
-        charges.extend(own.charges);
-        tables.push(own.table);
+        parts.push((vec![index], own));
     }
-    match fluid_table::join(&tables, pool_cpus) {
+    let needed: usize = parts.iter().map(|(_, own)| own.table.cpus).sum();
+    if needed > pool_cpus && options.clusters == Clusters::Grouped && dags.len() <= MAX_GROUPED_DAGS
+    {
+        let alone: Vec<usize> = parts.iter().map(|(_, own)| own.table.cpus).collect();
+        // By subset (bit `i`: DAG `i`): its plan, if it saves a CPU over its
+        // DAGs apart. Otherwise it is no use as a group.
+        let mut subsets: Vec<Option<(Vec<usize>, OfflinePlan)>> =
+            (0..1usize << dags.len()).map(|_| None).collect();
+        for (index, own) in parts.into_iter().enumerate() {
+            subsets[1 << index] = Some(own);
+        }
+        for (subset, best) in subsets.iter_mut().enumerate().skip(1) {
+            if best.is_some() {
+                continue;
+            }
+            let indices: Vec<usize> = (0..dags.len()).filter(|i| subset >> i & 1 == 1).collect();
+            let members: Vec<&DagData> = indices.iter().map(|&i| all[i]).collect();
+            let apart: usize = indices.iter().map(|&i| alone[i]).sum();
+            let most = (apart - 1).min(pool_cpus);
+            *best = fewest(&members, 1..=most).map(|plan| (indices, plan));
+        }
+        let cpus: Vec<Option<usize>> = subsets
+            .iter()
+            .map(|plan| plan.as_ref().map(|(_, plan)| plan.table.cpus))
+            .collect();
+        let Some(chosen) = best_partition(&cpus, pool_cpus) else {
+            return shared();
+        };
+        parts = chosen
+            .into_iter()
+            .filter_map(|subset| subsets[subset].take())
+            .collect();
+    } else if needed > pool_cpus {
+        return shared();
+    }
+
+    let mut charges = vec![OwnedCharge::default(); dags.len()];
+    let mut order = Vec::with_capacity(dags.len());
+    let mut tables = Vec::with_capacity(parts.len());
+    let mut clusters = Vec::with_capacity(parts.len());
+    let mut rounds = 0;
+    for (indices, loose) in parts {
+        let members: Vec<&DagData> = indices.iter().map(|&i| all[i]).collect();
+        let part = tightened(&members, loose);
+        rounds = rounds.max(part.rounds);
+        for (&index, charge) in indices.iter().zip(part.charges) {
+            charges[index] = charge;
+        }
+        order.extend_from_slice(&indices);
+        clusters.push(Cluster {
+            cpus: part.table.cpus,
+            dags: indices,
+        });
+        tables.push(part.table);
+    }
+    // The kernel numbers the DAGs in the order of the task set.
+    match fluid_table::join(&tables, pool_cpus).and_then(|table| table.renumber(&order)) {
         Ok(table) => Ok(OfflinePlan {
-            admitted: (0..dags.len()).collect(),
             charges,
             table,
             rounds,
@@ -522,6 +645,109 @@ pub(crate) fn plan_clusters(
         Err(_) => shared(),
     }
 }
+
+/// Split the task set into subsets that need at most `pool_cpus` CPUs
+/// together: as many as possible, so that few DAGs cut each other's DPs, and
+/// of those with the fewest CPUs. `cpus` is indexed by subset (bit `i`: DAG
+/// `i`); `None`: not to be used.
+fn best_partition(cpus: &[Option<usize>], pool_cpus: usize) -> Option<Vec<usize>> {
+    struct Search<'a> {
+        cpus: &'a [Option<usize>],
+        chosen: Vec<usize>,
+        best: Option<(usize, Vec<usize>)>,
+    }
+    impl Search<'_> {
+        fn run(&mut self, rest: usize, left: usize) {
+            if rest == 0 {
+                let better = self.best.as_ref().is_none_or(|(best_left, best)| {
+                    (self.chosen.len(), left) > (best.len(), *best_left)
+                });
+                if better {
+                    self.best = Some((left, self.chosen.clone()));
+                }
+                return;
+            }
+            // Each split once: the subset with the lowest DAG comes next.
+            let lowest = 1 << rest.trailing_zeros();
+            let others = rest ^ lowest;
+            let mut more = others;
+            loop {
+                let subset = lowest | more;
+                if let Some(left) = self.cpus[subset].and_then(|cpus| left.checked_sub(cpus)) {
+                    self.chosen.push(subset);
+                    self.run(rest ^ subset, left);
+                    self.chosen.pop();
+                }
+                if more == 0 {
+                    break;
+                }
+                more = (more - 1) & others;
+            }
+        }
+    }
+    let mut search = Search {
+        cpus,
+        chosen: Vec::new(),
+        best: None,
+    };
+    search.run(cpus.len().checked_sub(1)?, pool_cpus);
+    search.best.map(|(_, chosen)| chosen)
+}
+
+/// The plan of `loose`'s DAGs that ends each of them up to `max` before its
+/// deadline: first all by the same time, as long as `plan` has a plan for
+/// it, then each in turn by what is left. (Delays are times, not shares of a
+/// deadline; hence the same time and not the same ratio.) To the microsecond.
+///
+/// A plan is only taken if `plan` made it, so it holds like any other. More
+/// slack does not always need more CPUs, so there may be a plan with more.
+fn with_slack(
+    loose: OfflinePlan,
+    dags: usize,
+    max: Duration,
+    plan: impl Fn(Vec<OwnedCharge>) -> Option<OfflinePlan>,
+) -> OfflinePlan {
+    let max = u64::try_from(max.as_micros())
+        .unwrap_or(u64::MAX)
+        .min(MAX_SLACK_US);
+    let mut slack = vec![0u64; dags];
+    let mut best = loose;
+    // Raise the slack of `who` together.
+    let mut raise = |who: core::ops::Range<usize>| {
+        let (mut enough, mut too_much) = (slack[who.start], max + 1);
+        let mut next = max;
+        while enough < next && next < too_much {
+            let mut tried = slack.clone();
+            tried[who.clone()].fill(next);
+            let charges = tried
+                .iter()
+                .map(|&us| OwnedCharge {
+                    slack: Duration::from_micros(us),
+                    ..OwnedCharge::default()
+                })
+                .collect();
+            match plan(charges) {
+                Some(plan) => {
+                    best = plan;
+                    slack = tried;
+                    enough = next;
+                }
+                None => too_much = next,
+            }
+            next = enough + (too_much - enough) / 2;
+        }
+    };
+    raise(0..dags);
+    if dags > 1 {
+        for dag in 0..dags {
+            raise(dag..dag + 1);
+        }
+    }
+    best
+}
+
+/// The most slack [`with_slack`] tries: longer than any deadline here.
+const MAX_SLACK_US: u64 = 60_000_000;
 
 #[cfg(test)]
 mod tests {
@@ -581,6 +807,7 @@ mod tests {
         let charge = SlotCharge {
             parallel: false,
             per_segment: &[4],
+            ..SlotCharge::default()
         };
         let grown = fluid_dag(&dag, ms, &overhead, charge).unwrap();
         assert!(grown.is_seq);
@@ -654,7 +881,6 @@ mod tests {
             .flat_map(|n| layouts.map(|l| (n, l)))
         {
             let plan = plan_offline(&dags, 4, per_node, ms, &overhead, layout).unwrap();
-            assert_eq!(plan.admitted, [0, 1, 2]);
             assert!(plan.rounds > 1);
             let offline: Vec<OfflineDag> = dags
                 .iter()
@@ -691,6 +917,156 @@ mod tests {
         slot: Duration::from_micros(103),
     };
 
+    /// Per-node slots, no slack.
+    fn on(clusters: Clusters, layout: Layout) -> Options {
+        Options {
+            per_node: true,
+            layout,
+            clusters,
+            max_slack: Duration::ZERO,
+        }
+    }
+
+    fn shape(plan: &OfflinePlan) -> Vec<(usize, Vec<usize>)> {
+        plan.clusters
+            .iter()
+            .map(|c| (c.cpus, c.dags.clone()))
+            .collect()
+    }
+
+    /// The kernel's side of `plan`: it prepares every DAG from the charges
+    /// and admits it, no segment has more slots than charged, and the table
+    /// has each DAG only on its cluster's CPUs. Returns the kernel's DAGs.
+    fn check_in_kernel(dags: &[DagData], pool_cpus: usize, plan: &OfflinePlan) -> Vec<OfflineDag> {
+        let kernel = admit_offline(dags, pool_cpus, ms, &P99, &plan.charges).unwrap();
+        assert_eq!(kernel.len(), dags.len());
+        let kernel: Vec<OfflineDag> = kernel.into_iter().map(|dag| dag.offline).collect();
+        for (slots, charge) in plan
+            .table
+            .slots_per_segment(&kernel)
+            .iter()
+            .zip(&plan.charges)
+        {
+            assert_eq!(slots.len(), charge.per_segment.len());
+            assert!(slots.iter().zip(&charge.per_segment).all(|(s, c)| s <= c));
+        }
+        let mut first = 0;
+        for cluster in &plan.clusters {
+            for cpu in first..first + cluster.cpus {
+                for entry in plan.table.spans.iter().flat_map(|span| &span.cpus[cpu]) {
+                    let dag = usize::from(entry.dag);
+                    assert!(entry.dag == fluid_table::NO_DAG || cluster.dags.contains(&dag));
+                }
+            }
+            first += cluster.cpus;
+        }
+        assert!(first <= pool_cpus);
+        for (jobs, dag) in plan.table.jobs_per_hyperperiod.iter().zip(&kernel) {
+            let covered = dag.period.as_nanos() * u128::from(*jobs);
+            assert_eq!(covered, u128::from(plan.table.hyperperiod_ns));
+        }
+        kernel
+    }
+
+    /// DAGs 0 and 2 have room for each other, DAG 1 in between has not: apart
+    /// they need 2 + 2 + 2 CPUs, with 0 and 2 together 3 + 2.
+    #[test]
+    fn grouped_dags_share_cpus_only_when_apart_does_not_fit() {
+        let dags = [
+            diamond([1, 40, 40, 1], 60),
+            diamond([5, 50, 50, 5], 65),
+            diamond([1, 16, 16, 1], 30),
+        ];
+        for layout in [Layout::Wrap, Layout::KeepCpu] {
+            let grouped = on(Clusters::Grouped, layout);
+            let plan =
+                |cpus, options: Options| plan_clusters(&dags, cpus, ms, &P99, &options).unwrap();
+            let apart = plan(6, on(Clusters::PerDag, layout));
+            assert_eq!(shape(&apart).len(), 3);
+            let same = plan(6, grouped);
+            assert_eq!(same.table, apart.table);
+            assert_eq!(same.charges, apart.charges);
+
+            let together = plan(5, grouped);
+            assert_eq!(shape(&together), [(3, vec![0, 2]), (2, vec![1])]);
+            check_in_kernel(&dags, 5, &together);
+        }
+    }
+
+    #[test]
+    fn the_partition_with_the_most_parts_wins_then_the_fewest_cpus() {
+        // Subsets of three DAGs: {0} {1} {01} {2} {02} {12} {012}.
+        let cpus = |n: [usize; 7]| -> Vec<Option<usize>> {
+            [None]
+                .into_iter()
+                .chain(n.map(|n| Some(n).filter(|&n| n > 0)))
+                .collect()
+        };
+        let costs = cpus([2, 2, 3, 2, 3, 3, 4]);
+        assert_eq!(best_partition(&costs, 6), Some(vec![1, 2, 4]));
+        assert_eq!(best_partition(&costs, 4), Some(vec![7]));
+        assert_eq!(best_partition(&costs, 3), None);
+        let costs = cpus([2, 2, 0, 3, 4, 3, 0]);
+        assert_eq!(best_partition(&costs, 6), Some(vec![1, 6]));
+    }
+
+    #[test]
+    fn slack_ends_the_plan_early_on_the_same_cpus() {
+        let dags = [
+            diamond([1, 40, 40, 1], 60),
+            diamond([5, 50, 50, 5], 65),
+            diamond([1, 20, 20, 1], 30),
+            diamond([2, 2, 2, 2], 100),
+        ];
+        for (cpus, clusters) in [
+            (8, Clusters::PerDag),
+            (6, Clusters::Grouped),
+            (8, Clusters::None),
+        ] {
+            let plan = |max_slack| {
+                let options = Options {
+                    max_slack,
+                    ..on(clusters, Layout::KeepCpu)
+                };
+                plan_clusters(&dags, cpus, ms, &P99, &options).unwrap()
+            };
+            let loose = plan(Duration::ZERO);
+            let loose_dags = check_in_kernel(&dags, cpus, &loose);
+            for max in [us(300), Duration::MAX] {
+                let tight = plan(max);
+                assert_eq!(shape(&tight), shape(&loose));
+                let tight_dags = check_in_kernel(&dags, cpus, &tight);
+                for ((charge, tight), loose) in
+                    tight.charges.iter().zip(&tight_dags).zip(&loose_dags)
+                {
+                    assert!(charge.slack <= max);
+                    assert_eq!(tight.period, loose.period);
+                    assert_eq!(
+                        tight.virtual_deadline + charge.slack,
+                        loose.virtual_deadline
+                    );
+                    let last = tight.segments.last().unwrap();
+                    assert!(last.offset + last.relative_deadline <= tight.virtual_deadline);
+                }
+                let least = tight.charges.iter().map(|c| c.slack).min().unwrap();
+                assert!(least >= us(300), "{least:?}");
+            }
+        }
+    }
+
+    /// Without room to finish earlier the plan stays as it is.
+    #[test]
+    fn a_full_cluster_has_no_slack() {
+        let full = [dag(&[10, 10], &[(0, 1)], 20)];
+        let options = Options {
+            max_slack: Duration::MAX,
+            ..on(Clusters::PerDag, Layout::Wrap)
+        };
+        let plan = plan_clusters(&full, 2, ms, &Overhead::ZERO, &options).unwrap();
+        assert_eq!(plan.charges[0].slack, Duration::ZERO);
+        assert_eq!(shape(&plan), [(1, vec![0])]);
+    }
+
     /// Alone on its CPUs a segment is one DP, in which a thread is split at
     /// most once: two slots, whatever the other DAGs are. So the capacity
     /// with two slots charged everywhere, rounded up, is always enough.
@@ -702,15 +1078,16 @@ mod tests {
             let dag = dag(&[3 + i % 7, 31 + i, 37 + i % 13, 29, 5], &edges, 80 + i);
             for layout in [Layout::Wrap, Layout::KeepCpu] {
                 let set = core::slice::from_ref(&dag);
-                let plan = plan_clusters(set, 14, true, ms, &P99, layout).unwrap();
+                let plan = plan_clusters(set, 14, ms, &P99, &on(Clusters::PerDag, layout)).unwrap();
                 assert!(plan.charges[0].per_segment.iter().all(|&slots| slots <= 2));
                 let two = SlotCharge {
                     parallel: plan.charges[0].parallel,
                     per_segment: &[2; 8],
+                    ..SlotCharge::default()
                 };
                 parallel += usize::from(two.parallel);
                 let most = fluid_dag(&dag, ms, &P99, two).unwrap().required;
-                assert!(plan.clusters[0] as f64 <= most.ceil(), "{most}");
+                assert!(plan.clusters[0].cpus as f64 <= most.ceil(), "{most}");
             }
         }
         assert!(parallel > 50);
@@ -724,9 +1101,12 @@ mod tests {
             diamond([3, 30, 32, 4], 50),
         ];
         for (per_node, layout) in [(true, Layout::KeepCpu), (false, Layout::Wrap)] {
-            let plan = plan_clusters(&dags, 6, per_node, ms, &P99, layout).unwrap();
-            assert_eq!(plan.admitted, [0, 1, 2]);
-            assert_eq!(plan.clusters, [2, 1, 2]);
+            let options = Options {
+                per_node,
+                ..on(Clusters::PerDag, layout)
+            };
+            let plan = plan_clusters(&dags, 6, ms, &P99, &options).unwrap();
+            assert_eq!(shape(&plan), [(2, vec![0]), (1, vec![1]), (2, vec![2])]);
             assert_eq!(plan.table.cpus, 6);
             let owner = [Some(0), Some(0), Some(1), Some(2), Some(2), None];
             for span in &plan.table.spans {
@@ -739,7 +1119,7 @@ mod tests {
             }
             // The kernel prepares the DAGs from the charges and admits them
             // against the whole pool.
-            let kernel = admit_offline(&dags, 5, ms, &P99, &plan.charges);
+            let kernel = admit_offline(&dags, 5, ms, &P99, &plan.charges).unwrap();
             assert_eq!(kernel.len(), 3);
             let offline: Vec<OfflineDag> = kernel.into_iter().map(|dag| dag.offline).collect();
             for (slots, charge) in plan
@@ -758,13 +1138,47 @@ mod tests {
         // Capacity below 1.5 each: two CPUs each apart, three together.
         let dags = [diamond([1, 40, 40, 1], 60), diamond([1, 40, 40, 1], 60)];
         let zero = Overhead::ZERO;
-        let plan = |cpus| plan_clusters(&dags, cpus, true, ms, &zero, Layout::Wrap).unwrap();
-        assert_eq!(plan(4).clusters, [2, 2]);
+        let options = on(Clusters::PerDag, Layout::Wrap);
+        let plan = |cpus| plan_clusters(&dags, cpus, ms, &zero, &options).unwrap();
+        assert_eq!(shape(&plan(4)), [(2, vec![0]), (2, vec![1])]);
         let shared = plan(3);
         assert!(shared.clusters.is_empty());
-        assert_eq!(shared.admitted, [0, 1]);
         let without = plan_offline(&dags, 3, true, ms, &zero, Layout::Wrap).unwrap();
         assert_eq!(shared.table, without.table);
+    }
+
+    /// The worked example of the paper's Algorithm 1 (one time unit = 10 ms):
+    /// 2 + 1 CPUs, one slot per segment thread and per `τ_seq` job, two
+    /// rounds. On two CPUs one DAG would still fit, but the set is rejected.
+    #[test]
+    fn the_papers_example_is_planned_as_a_whole_or_rejected() {
+        let dags = [diamond([20, 40, 40, 20], 100), dag(&[6, 6], &[(0, 1)], 50)];
+        let overhead = Overhead {
+            node: us(1_000),
+            edge: us(2_000),
+            slot: us(1_000),
+        };
+        let options = on(Clusters::PerDag, Layout::KeepCpu);
+        let plan = plan_clusters(&dags, 3, ms, &overhead, &options).unwrap();
+        assert_eq!(shape(&plan), [(2, vec![0]), (1, vec![1])]);
+        assert_eq!(plan.rounds, 2);
+        assert_eq!(plan.charges[0].per_segment, [1, 1, 1]);
+        assert_eq!(plan.charges[1].per_segment, [1]);
+        let capacity = [2.0 * 42.0 / 52.0, 15.0 / 50.0];
+        for ((dag, charge), capacity) in dags.iter().zip(&plan.charges).zip(capacity) {
+            let required = fluid_dag(dag, ms, &overhead, charge.get())
+                .unwrap()
+                .required;
+            assert!((required - capacity).abs() < 1e-9, "{required}");
+        }
+
+        for clusters in [Clusters::None, Clusters::PerDag, Clusters::Grouped] {
+            let options = on(clusters, Layout::KeepCpu);
+            let two = plan_clusters(&dags, 2, ms, &overhead, &options);
+            assert_eq!(two.err(), Some(PlanError::NotAdmitted { dag: 1 }));
+            // The first DAG alone does fit.
+            assert!(plan_clusters(&dags[..1], 2, ms, &overhead, &options).is_ok());
+        }
     }
 
     /// Segments whose lengths are not whole nanoseconds: each still ends
@@ -790,6 +1204,7 @@ mod tests {
                 let charge = SlotCharge {
                     parallel: true,
                     per_segment: &[],
+                    ..SlotCharge::default()
                 };
                 let Ok(fluid) = fluid_dag(&dag, ms, &overhead, charge) else {
                     continue;
@@ -822,7 +1237,6 @@ mod tests {
             slot: us(150),
         };
         let plan = plan_offline(&dags, 3, true, ms, &overhead, Layout::Wrap).unwrap();
-        assert_eq!(plan.admitted, [0, 1, 2]);
         let mut supply = alloc::collections::BTreeMap::new();
         for cpu in 0..plan.table.cpus {
             let mut entries: Vec<_> = plan
@@ -858,14 +1272,14 @@ mod tests {
         // Exactly full: 2 CPUs for 2.0.
         let full = [dag(&[10, 10], &[(0, 1)], 20), dag(&[10, 10], &[(0, 1)], 20)];
         let plain = plan_offline(&full, 2, true, ms, &Overhead::ZERO, Layout::Wrap).unwrap();
-        assert_eq!((plain.admitted.len(), plain.rounds), (2, 1));
+        assert_eq!((plain.charges.len(), plain.rounds), (2, 1));
         let overhead = Overhead {
             slot: us(100),
             ..Overhead::ZERO
         };
         assert_eq!(
             plan_offline(&full, 2, true, ms, &overhead, Layout::Wrap).err(),
-            Some(PlanError::Table(TableError::NoDags))
+            Some(PlanError::NotAdmitted { dag: 0 })
         );
     }
 }

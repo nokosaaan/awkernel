@@ -306,6 +306,8 @@ fn init_interrupt() {
 ///    (`busy_work::spin_work`); without this, it falls back to a wall-clock
 ///    wait that also counts time spent preempted.
 fn init_cpu_execution_speed(cpu_id: usize) {
+    awkernel_lib::cpu::record_core_kind();
+
     #[cfg(all(feature = "dvfs", not(feature = "std")))]
     match unsafe { awkernel_lib::dvfs::cpu_init(cpu_id) } {
         Ok(_) => log::info!("CPU#{cpu_id} Successfully initialized DVFS"),

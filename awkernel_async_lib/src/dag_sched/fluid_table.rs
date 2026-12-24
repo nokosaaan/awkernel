@@ -114,6 +114,8 @@ pub struct OfflineDag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
     NoDags,
+    /// [`BuiltTable::renumber`] got numbers that are not a permutation.
+    NotAnOrder,
     NoCpus,
     /// More DAGs than [`NO_DAG`] can index.
     TooManyDags(usize),
@@ -469,6 +471,36 @@ pub fn join(parts: &[BuiltTable], cpus: usize) -> Result<BuiltTable, TableError>
 }
 
 impl BuiltTable {
+    /// The same table with DAG `i` numbered `order[i]`; `order` must hold
+    /// every number below its length once. For [`join`]ed parts whose DAGs do
+    /// not follow each other in the task set.
+    pub fn renumber(mut self, order: &[usize]) -> Result<Self, TableError> {
+        let mut jobs = vec![None; self.jobs_per_hyperperiod.len()];
+        if order.len() != jobs.len() {
+            return Err(TableError::NotAnOrder);
+        }
+        for (&to, &count) in order.iter().zip(&self.jobs_per_hyperperiod) {
+            match jobs.get_mut(to) {
+                Some(slot @ None) => *slot = Some(count),
+                _ => return Err(TableError::NotAnOrder),
+            }
+        }
+        self.jobs_per_hyperperiod = jobs.into_iter().flatten().collect();
+        for entry in self
+            .spans
+            .iter_mut()
+            .flat_map(|span| span.cpus.iter_mut().flatten())
+        {
+            if entry.dag != NO_DAG {
+                entry.dag = order
+                    .get(usize::from(entry.dag))
+                    .and_then(|&to| u16::try_from(to).ok())
+                    .ok_or(TableError::NotAnOrder)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// How many slots one thread of each segment of `dags` (what [`build`]
     /// got) starts in one job, at most: `result[dag][segment]`. A CPU that
     /// goes on with the same owner starts no new slot. With per-DAG slots a
@@ -861,6 +893,49 @@ mod tests {
             .collect();
         list.dedup_by(|later, earlier| same_owner(earlier, later));
         list
+    }
+
+    #[test]
+    fn renumbering_moves_entries_and_job_counts_together() {
+        let ms = Duration::from_millis;
+        let dag = |period: u64| OfflineDag {
+            period: ms(period),
+            virtual_deadline: ms(period),
+            segments: vec![SegmentTemplate {
+                offset: Duration::ZERO,
+                relative_deadline: ms(period),
+                concurrency: 1,
+                rate: 0.4,
+                gate_nodes: vec![0],
+                active_nodes: vec![0],
+            }],
+        };
+        let [a, b, c] = [dag(10), dag(20), dag(40)];
+        let table = |dags: &[&OfflineDag]| {
+            let dags: Vec<OfflineDag> = dags.iter().map(|&dag| dag.clone()).collect();
+            build(&dags, 1, true).unwrap()
+        };
+        // {a, c} and {b}: the table's DAGs 0, 1, 2 are a, c, b.
+        let joined = join(&[table(&[&a, &c]), table(&[&b])], 3).unwrap();
+        assert_eq!(joined.jobs_per_hyperperiod, [4, 1, 2]);
+        let t = joined.clone().renumber(&[0, 2, 1]).unwrap();
+        assert_eq!(t.jobs_per_hyperperiod, [4, 2, 1]);
+        let owners = |t: &BuiltTable, cpu: usize| {
+            let mut dags: Vec<u16> = t
+                .spans
+                .iter()
+                .flat_map(|span| span.cpus[cpu].iter().map(|e| e.dag))
+                .collect();
+            dags.sort_unstable();
+            dags.dedup();
+            dags
+        };
+        assert_eq!(owners(&t, 0), [0, 2, NO_DAG]);
+        assert_eq!(owners(&t, 1), [1, NO_DAG]);
+        assert_eq!(owners(&t, 2), [NO_DAG]);
+        for bad in [&[0, 1][..], &[0, 1, 1], &[0, 1, 3]] {
+            assert_eq!(joined.clone().renumber(bad), Err(TableError::NotAnOrder));
+        }
     }
 
     #[test]

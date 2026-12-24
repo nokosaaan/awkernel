@@ -69,9 +69,15 @@
 //! algorithm it actually booted, instead of reusing Federated's own
 //! decision as a stand-in for every algorithm (which conflates "the real
 //! machine deviated from theory" with "this algorithm's own theory was
-//! never actually evaluated"). `laxity` has no admission test of its own
-//! (its kernel build puts every DAG on global EDF without any admission
-//! check), so for it `accepted` -- Federated's decision -- is only a proxy.
+//! never actually evaluated"). `laxity` has no admission test of its own:
+//! its kernel build puts every DAG on global EDF without any admission
+//! check. `gedf_accepted` is a sufficient test for global EDF
+//! (`policy::gedf`, implicit deadlines only; absent otherwise).
+//!
+//! `dag_fluid_delay_accepted` (with `--fluid-delay`) is DAG-Fluid's verdict
+//! when its plan leaves room for run-time delays: the same planner as a
+//! kernel build with `RD_GEN_FLUID_{EDGE,NODE,SLOT}_US`
+//! (`fluid_offline::plan_clusters`, per-node slots, `keep_cpu` layout).
 //!
 //! No file staging, no kernel build, no boot: `manifest_jsonl` records
 //! which pool directory and filenames each trial drew and whether it was
@@ -81,7 +87,9 @@
 //! algorithm, and compares the resulting measured deadline-miss rate
 //! against this file's own per-bin acceptance ratio.
 //!
-//! Usage: `theory_vs_reality <pool_dir> <real_cores> <dags_per_set>
+//! Usage: `theory_vs_reality [--config s0|s1|s2]
+//! [--fluid-delay <edge_us>,<node_us>,<slot_us>]
+//! [--fluid-clusters none|per_dag|grouped] <pool_dir> <real_cores> <dags_per_set>
 //! <trials_per_bin> <manifest_jsonl_path> [<u_norm_min> <u_norm_max>
 //! <u_norm_step> [<seed>]]` (defaults `0.10 1.00 0.05`, random seed), or
 //! `theory_vs_reality` without arguments to be asked for each value (stdin;
@@ -89,7 +97,8 @@
 //! and how many pool DAGs fall in it (a window with fewer than
 //! `dags_per_set` is skipped), and writes the run's values, the seed and the
 //! equivalent command line to `<manifest_jsonl_path>.params.json`. It prints
-//! `u_norm,federated_ratio,vfed_ratio,dag_fluid_ratio,sfs_ratio` CSV to stdout
+//! `u_norm,federated_ratio,vfed_ratio,dag_fluid_ratio,sfs_ratio,gedf_ratio,
+//! dag_fluid_delay_ratio` (the last two empty without a verdict) CSV to stdout
 //! (one row per `u_norm` bin with enough DAGs in its window, ascending
 //! `u_norm`) and writes the same CSV to `<manifest_jsonl_path>.ratio.csv`.
 //!
@@ -100,23 +109,39 @@
 //! manifest are created, and a leading `~/` in an interactive answer is
 //! expanded to `$HOME`.
 
+extern crate alloc;
+
+#[path = "../src/dag_stats.rs"]
+#[allow(dead_code)]
+mod dag_stats;
+#[path = "../src/fluid_offline.rs"]
+mod fluid_offline;
+#[path = "../src/parse_yaml.rs"]
+#[allow(dead_code)]
+mod parse_yaml;
+
 use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use awkernel_async_lib::dag_sched::{
+    fluid_table::Layout,
     graph::DagGraph,
     metrics::DagMetrics,
     policy::{
         dag_fluid::{self, Segment},
         federated::{self, FedTask, FederatedVariant},
+        gedf,
         sfs::{self, SfsTask},
         vfed::{self, PackingStrategy},
     },
 };
+use fluid_offline::{Clusters, Options, Overhead, plan_clusters};
 use rand::{SeedableRng, rngs::StdRng, seq::IndexedRandom};
 
 const DEFAULT_U_NORM_MIN: f64 = 0.10;
@@ -132,6 +157,7 @@ const WINDOW_FRACTION_OF_STEP: f64 = 0.3;
 
 struct PoolEntry {
     name: String,
+    yaml: String,
     metrics: DagMetrics,
     segments: Vec<Segment>,
     graph: DagGraph,
@@ -151,7 +177,8 @@ enum EvalConfig {
     S0Ht,
     /// HT off (`smt_disable`), P- and E-cores: 16 CPUs, m = 14.
     S1NoHt,
-    /// HT off, P-cores only: 8 CPUs, m = 7 (not implemented in the kernel yet).
+    /// HT off, DAG pool on P-cores only: 8 P-cores, of which CPU 0 is the
+    /// primary one, m = 7 (the kernel's `AWKERNEL_DAG_POOL_CPUS`).
     S2POnly,
     /// Anything else (and every command-line run).
     Custom,
@@ -195,8 +222,86 @@ impl EvalConfig {
     }
 }
 
+/// The run-time delays the delay-aware DAG-Fluid verdict leaves room for.
+#[derive(Clone, Copy)]
+struct FluidDelay {
+    /// Edge, node and slot, in microseconds.
+    us: [u32; 3],
+    clusters: Clusters,
+}
+
+/// Measured on the evaluation machine in S1 (job-level p99).
+const DEFAULT_FLUID_DELAY: &str = "277,250,103";
+
+impl FluidDelay {
+    fn parse_us(v: &str) -> Result<[u32; 3], String> {
+        v.split(',')
+            .map(|v| v.trim().parse().ok())
+            .collect::<Option<Vec<u32>>>()
+            .and_then(|us| us.try_into().ok())
+            .ok_or_else(|| format!("expected <edge_us>,<node_us>,<slot_us>, got '{v}'"))
+    }
+
+    fn parse_clusters(v: &str) -> Result<Clusters, String> {
+        match v {
+            "none" => Ok(Clusters::None),
+            "per_dag" => Ok(Clusters::PerDag),
+            "grouped" => Ok(Clusters::Grouped),
+            _ => Err(format!("answer none, per_dag or grouped, got '{v}'")),
+        }
+    }
+
+    fn clusters_name(self) -> &'static str {
+        match self.clusters {
+            Clusters::None => "none",
+            Clusters::PerDag => "per_dag",
+            Clusters::Grouped => "grouped",
+        }
+    }
+
+    /// Whether DAG-Fluid has a plan for `set` on `cpus` CPUs with these
+    /// delays. The YAML's time unit is milliseconds, the kernel's default.
+    fn accepts(self, set: &[&PoolEntry], cpus: u16) -> bool {
+        let yamls: Vec<&str> = set.iter().map(|e| e.yaml.as_str()).collect();
+        let dags = parse_yaml::parse_dags(&yamls).expect("the pool was parsed before");
+        let [edge, node, slot] = self.us.map(|us| Duration::from_micros(us.into()));
+        let options = Options {
+            per_node: true,
+            layout: Layout::KeepCpu,
+            clusters: self.clusters,
+            max_slack: Duration::ZERO,
+        };
+        let unit = |v: f64| Duration::try_from_secs_f64(v / 1e3).ok();
+        let overhead = Overhead { edge, node, slot };
+        plan_clusters(&dags, cpus.into(), unit, &overhead, &options).is_ok()
+    }
+
+    /// [`FluidDelay::accepts`] for every set, on all host CPUs.
+    fn accepts_all(self, sets: &[Vec<&PoolEntry>], cpus: u16) -> Vec<bool> {
+        let accepted: Vec<AtomicBool> = sets.iter().map(|_| AtomicBool::new(false)).collect();
+        let next = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let (Some(set), Some(accepted)) = (sets.get(i), accepted.get(i)) else {
+                            break;
+                        };
+                        accepted.store(self.accepts(set, cpus), Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        accepted.into_iter().map(AtomicBool::into_inner).collect()
+    }
+}
+
 struct Params {
     config: EvalConfig,
+    /// None: no delay-aware DAG-Fluid verdict.
+    fluid_delay: Option<FluidDelay>,
     pool_dir: String,
     real_cores: u16,
     dags_per_set: usize,
@@ -211,7 +316,8 @@ struct Params {
     seed: u64,
 }
 
-const USAGE: &str = "usage: theory_vs_reality <pool_dir> <real_cores> <dags_per_set> <trials_per_bin> \
+const USAGE: &str = "usage: theory_vs_reality [--config s0|s1|s2] [--fluid-delay <edge_us>,<node_us>,<slot_us>] \
+                     [--fluid-clusters none|per_dag|grouped] <pool_dir> <real_cores> <dags_per_set> <trials_per_bin> \
                      <manifest_jsonl_path> [<u_norm_min> <u_norm_max> <u_norm_step> [<seed>]]\n       \
                      theory_vs_reality            (no arguments: asks for each value)";
 
@@ -262,7 +368,8 @@ fn expand_tilde(v: &str) -> String {
 /// Default pool for the interactive mode: RD-Gen's wide pool
 /// (`scripts/generate_wide_pool.py`), next to this repository.
 /// The first that exists is the default (relative to `$HOME`).
-const DEFAULT_POOL_CANDIDATES: [&str; 2] = [
+const DEFAULT_POOL_CANDIDATES: [&str; 3] = [
+    "ws/RD-Gen/test/awkernel_wide_pool_implicit",
     "ws/RD-Gen/test/awkernel_wide_pool",
     "azumi-lab/RD-Gen/test/awkernel_wide_pool",
 ];
@@ -289,7 +396,25 @@ fn check_u_norm_range(lo: f64, hi: f64, step: f64) -> Result<(), String> {
 
 impl Params {
     fn from_args(args: &[String]) -> Result<Self, String> {
-        let (p, c, d, t, m, range, seed) = match args {
+        let mut config = EvalConfig::Custom;
+        let mut delay_us = None;
+        let mut clusters = None;
+        let mut positional = Vec::new();
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            let mut value = || rest.next().ok_or_else(|| USAGE.to_string());
+            match arg.as_str() {
+                "--config" => config = EvalConfig::parse(value()?)?,
+                "--fluid-delay" => delay_us = Some(FluidDelay::parse_us(value()?)?),
+                "--fluid-clusters" => clusters = Some(FluidDelay::parse_clusters(value()?)?),
+                option if option.starts_with("--") => return Err(USAGE.to_string()),
+                _ => positional.push(arg.clone()),
+            }
+        }
+        if delay_us.is_none() && clusters.is_some() {
+            return Err("--fluid-clusters needs --fluid-delay".to_string());
+        }
+        let (p, c, d, t, m, range, seed) = match positional.as_slice() {
             [p, c, d, t, m] => (p, c, d, t, m, None, None),
             [p, c, d, t, m, lo, hi, step] => (p, c, d, t, m, Some((lo, hi, step)), None),
             [p, c, d, t, m, lo, hi, step, s] => (p, c, d, t, m, Some((lo, hi, step)), Some(s)),
@@ -313,10 +438,22 @@ impl Params {
                 .map_err(|_| format!("seed must be a u64, got '{s}'"))?,
             None => rand::random::<u64>(),
         };
+        let real_cores: u16 = parse_positive("real_cores", c)?;
+        if config != EvalConfig::Custom && real_cores.to_string() != config.default_m() {
+            return Err(format!(
+                "configuration {} has {} DAG-pool cores, not {real_cores}",
+                config.tag(),
+                config.default_m()
+            ));
+        }
         Ok(Self {
-            config: EvalConfig::Custom,
+            config,
+            fluid_delay: delay_us.map(|us| FluidDelay {
+                us,
+                clusters: clusters.unwrap_or(Clusters::PerDag),
+            }),
             pool_dir: p.clone(),
-            real_cores: parse_positive("real_cores", c)?,
+            real_cores,
             dags_per_set: parse_positive("dags_per_set", d)?,
             trials_per_bin: parse_positive("trials_per_bin", t)?,
             manifest_path: m.clone(),
@@ -334,16 +471,9 @@ impl Params {
         eprintln!("evaluation configuration (i7-14650HX):");
         eprintln!("  s0 = S0 HT on,  P+E cores (24 CPUs, m = 22)");
         eprintln!("  s1 = S1 HT off, P+E cores (16 CPUs, m = 14)");
-        eprintln!(
-            "  s2 = S2 HT off, P-cores only (8 CPUs, m = 7; not implemented in the kernel yet)"
-        );
+        eprintln!("  s2 = S2 HT off, DAGs on P-cores only (m = 7)");
         eprintln!("  c  = custom");
         let config = ask_until("configuration [s0/s1/s2/c]", Some("s0"), EvalConfig::parse)?;
-        if config == EvalConfig::S2POnly {
-            eprintln!(
-                "  note: the kernel cannot boot P-cores only yet; real_machine_trial.py refuses S2 manifests"
-            );
-        }
         let home = env::var("HOME").unwrap_or_default();
         let default_pool = DEFAULT_POOL_CANDIDATES
             .iter()
@@ -383,6 +513,25 @@ impl Params {
                 Err(e) => eprintln!("  {e}"),
             }
         };
+        let delay_us = ask_until(
+            "DAG-Fluid delays edge,node,slot in us ('-': no delay-aware verdict)",
+            Some(DEFAULT_FLUID_DELAY),
+            |v| match v {
+                "-" => Ok(None),
+                v => FluidDelay::parse_us(v).map(Some),
+            },
+        )?;
+        let fluid_delay = match delay_us {
+            Some(us) => Some(FluidDelay {
+                us,
+                clusters: ask_until(
+                    "DAG-Fluid clusters with delays [none/per_dag/grouped]",
+                    Some("per_dag"),
+                    FluidDelay::parse_clusters,
+                )?,
+            }),
+            None => None,
+        };
         let random_seed = rand::random::<u64>().to_string();
         let seed: u64 = ask_until("seed (blank: random)", Some(&random_seed), |v| {
             v.parse::<u64>()
@@ -419,6 +568,7 @@ impl Params {
         };
         Ok(Self {
             config,
+            fluid_delay,
             pool_dir,
             real_cores,
             dags_per_set,
@@ -434,8 +584,22 @@ impl Params {
 
     /// The command line that repeats this run (the manifest is appended to).
     fn command_line(&self) -> String {
+        let mut options = String::new();
+        if self.config != EvalConfig::Custom
+            && self.real_cores.to_string() == self.config.default_m()
+        {
+            let name = self.config.tag().get(..2).unwrap_or_default();
+            options.push_str(&format!("--config {} ", name.to_ascii_lowercase()));
+        }
+        if let Some(delay) = self.fluid_delay {
+            let [edge, node, slot] = delay.us;
+            options.push_str(&format!(
+                "--fluid-delay {edge},{node},{slot} --fluid-clusters {} ",
+                delay.clusters_name()
+            ));
+        }
         format!(
-            "theory_vs_reality {} {} {} {} {} {} {} {} {}",
+            "theory_vs_reality {options}{} {} {} {} {} {} {} {} {}",
             self.pool_dir,
             self.real_cores,
             self.dags_per_set,
@@ -530,6 +694,11 @@ fn main() -> ExitCode {
     let per_dag_scale = real_cores as f64 / dags_per_set as f64;
     let delta = WINDOW_FRACTION_OF_STEP * u_norm_step * per_dag_scale;
     let u_norms = u_norm_values(u_norm_min, u_norm_max, u_norm_step);
+    let optional_ratio = |accepted: Option<usize>| {
+        accepted.map_or_else(String::new, |n| {
+            format!("{:.2}", 100.0 * n as f64 / trials_per_bin as f64)
+        })
+    };
 
     // Coverage check before drawing anything: a window with fewer DAGs
     // than dags_per_set is skipped (no CSV row, no manifest record).
@@ -607,7 +776,8 @@ fn main() -> ExitCode {
         "{{\"pool_dir\":\"{}\",\"real_cores\":{real_cores},\"dags_per_set\":{dags_per_set},\
          \"trials_per_bin\":{trials_per_bin},\"u_norm_min\":{u_norm_min},\"u_norm_max\":{u_norm_max},\
          \"u_norm_step\":{u_norm_step},\"seed\":{seed},\"window_fraction_of_step\":{WINDOW_FRACTION_OF_STEP},\
-         \"pool_dags\":{},\"skipped_u_norm\":{:?},\"command\":\"{}\",\"config\":\"{}\",\"smt_disable\":{}}}\n",
+         \"pool_dags\":{},\"skipped_u_norm\":{:?},\"command\":\"{}\",\"config\":\"{}\",\"smt_disable\":{},\
+         \"fluid_delay\":{}}}\n",
         dags_dir.display(),
         pool.len(),
         short_bins,
@@ -617,6 +787,17 @@ fn main() -> ExitCode {
             .config
             .smt_disable()
             .map_or_else(|| "null".to_string(), |b| b.to_string()),
+        params.fluid_delay.map_or_else(
+            || "null".to_string(),
+            |delay| {
+                let [edge, node, slot] = delay.us;
+                format!(
+                    "{{\"edge_us\":{edge},\"node_us\":{node},\"slot_us\":{slot},\
+                     \"layout\":\"keep_cpu\",\"clusters\":\"{}\"}}",
+                    delay.clusters_name()
+                )
+            }
+        ),
     );
     if let Err(e) = fs::write(&params_path, params_json) {
         eprintln!("cannot write '{params_path}': {e}");
@@ -630,8 +811,9 @@ fn main() -> ExitCode {
 
     // The CSV goes to stdout and, so it is kept with the manifest, to a file.
     let ratio_path = format!("{manifest_jsonl_path}.ratio.csv");
-    let mut ratio_csv =
-        String::from("u_norm,federated_ratio,vfed_ratio,dag_fluid_ratio,sfs_ratio\n");
+    let mut ratio_csv = String::from(
+        "u_norm,federated_ratio,vfed_ratio,dag_fluid_ratio,sfs_ratio,gedf_ratio,dag_fluid_delay_ratio\n",
+    );
     print!("{ratio_csv}");
     for &u_norm in &u_norms {
         let (lo, hi) = window_of(u_norm, per_dag_scale, delta);
@@ -656,11 +838,20 @@ fn main() -> ExitCode {
         let mut vfed_accepted = 0usize;
         let mut dag_fluid_accepted = 0usize;
         let mut sfs_accepted = 0usize;
-        for trial in 0..trials_per_bin {
-            let set: Vec<&PoolEntry> = window
-                .choose_multiple(&mut rng, dags_per_set)
-                .copied()
-                .collect();
+        // `None` without a verdict (for global EDF: in any trial).
+        let mut gedf_accepted = Some(0usize);
+        let sets: Vec<Vec<&PoolEntry>> = (0..trials_per_bin)
+            .map(|_| {
+                window
+                    .choose_multiple(&mut rng, dags_per_set)
+                    .copied()
+                    .collect()
+            })
+            .collect();
+        let delay_verdicts = params
+            .fluid_delay
+            .map(|delay| delay.accepts_all(&sets, real_cores));
+        for (trial, set) in sets.iter().enumerate() {
             let metrics: Vec<DagMetrics> = set.iter().map(|e| e.metrics).collect();
 
             let fed_tasks: Vec<FedTask<'_>> = set
@@ -709,29 +900,39 @@ fn main() -> ExitCode {
                 sfs_accepted += 1;
             }
 
+            let gedf_ok = gedf::is_batch_feasible(&metrics, real_cores);
+            gedf_accepted = gedf_accepted
+                .zip(gedf_ok)
+                .map(|(accepted, ok)| accepted + usize::from(ok));
+            let delay_ok = delay_verdicts.as_ref().and_then(|v| v.get(trial).copied());
+
             let u_sigma_actual: f64 = set.iter().map(|e| e.utilization).sum();
             write_trial_record(
                 &mut manifest,
                 u_norm,
                 trial,
                 &dags_dir,
-                &set,
+                set,
                 fed_variant,
                 fed_ok,
                 vfed_ok,
                 dag_fluid_ok,
                 sfs_ok,
+                gedf_ok,
+                delay_ok,
                 u_sigma_actual,
                 real_cores,
             );
         }
 
         let row = format!(
-            "{u_norm:.4},{:.2},{:.2},{:.2},{:.2}\n",
+            "{u_norm:.4},{:.2},{:.2},{:.2},{:.2},{},{}\n",
             100.0 * fed_accepted as f64 / trials_per_bin as f64,
             100.0 * vfed_accepted as f64 / trials_per_bin as f64,
             100.0 * dag_fluid_accepted as f64 / trials_per_bin as f64,
             100.0 * sfs_accepted as f64 / trials_per_bin as f64,
+            optional_ratio(gedf_accepted),
+            optional_ratio(delay_verdicts.map(|v| v.iter().filter(|&&ok| ok).count())),
         );
         print!("{row}");
         ratio_csv.push_str(&row);
@@ -808,13 +1009,15 @@ fn load_and_prefilter_pool(dags_dir: &Path) -> Result<(Vec<PoolEntry>, usize), S
 
     let mut survivors = Vec::new();
     let mut dropped = 0usize;
-    for ((name, (config, segments)), graph) in names.into_iter().zip(configs).zip(graphs) {
+    let loaded = names.into_iter().zip(yaml_contents.iter().cloned());
+    for (((name, yaml), (config, segments)), graph) in loaded.zip(configs).zip(graphs) {
         match federated::classify_dag(&config) {
             Err(_) => {
                 dropped += 1;
             }
             _ => survivors.push(PoolEntry {
                 name,
+                yaml,
                 utilization: config.volume as f64 / config.period as f64,
                 metrics: config,
                 segments,
@@ -829,8 +1032,7 @@ fn load_and_prefilter_pool(dags_dir: &Path) -> Result<(Vec<PoolEntry>, usize), S
 /// directory and *distinct* filenames (in draw order) were drawn, whether
 /// the whole set was predicted ACCEPT under `real_cores` by each of
 /// the three independent theories (`accepted` = Federated's batch
-/// admission under `federated_variant`, also the proxy used for `laxity`
-/// -- see this file's module doc; `vfed_accepted`/`dag_fluid_accepted` =
+/// admission under `federated_variant`; `vfed_accepted`/`dag_fluid_accepted` =
 /// that algorithm's own), the
 /// `real_cores` those theories were given, and this particular draw's own
 /// *actual* `U_Sigma`/`u_norm` (`u_norm_actual = u_sigma_actual /
@@ -855,6 +1057,8 @@ fn write_trial_record(
     vfed_accepted: bool,
     dag_fluid_accepted: bool,
     sfs_accepted: bool,
+    gedf_accepted: Option<bool>,
+    dag_fluid_delay_accepted: Option<bool>,
     u_sigma_actual: f64,
     real_cores: u16,
 ) {
@@ -864,10 +1068,15 @@ fn write_trial_record(
         .collect::<Vec<_>>()
         .join(",");
     let u_norm_actual = u_sigma_actual / real_cores as f64;
+    let optional = |key: &str, verdict: Option<bool>| {
+        verdict.map_or_else(String::new, |ok| format!("\"{key}\":{ok},"))
+    };
+    let gedf = optional("gedf_accepted", gedf_accepted);
+    let delay = optional("dag_fluid_delay_accepted", dag_fluid_delay_accepted);
     let line = format!(
         "{{\"u_norm\":{u_norm:.4},\"trial\":{trial},\"dags_dir\":\"{}\",\"dags\":[{dags}],\
          \"real_cores\":{real_cores},\"federated_variant\":\"{federated_variant:?}\",\"accepted\":{accepted},\"vfed_accepted\":{vfed_accepted},\
-         \"dag_fluid_accepted\":{dag_fluid_accepted},\"sfs_accepted\":{sfs_accepted},\"u_sigma_actual\":{u_sigma_actual:.6},\
+         \"dag_fluid_accepted\":{dag_fluid_accepted},\"sfs_accepted\":{sfs_accepted},{gedf}{delay}\"u_sigma_actual\":{u_sigma_actual:.6},\
          \"u_norm_actual\":{u_norm_actual:.6}}}\n",
         dags_dir.display(),
     );

@@ -363,36 +363,30 @@ pub fn registered_rings() -> Vec<(u32, Arc<JobRing>)> {
         .collect()
 }
 
-/// Publish a release from a source node's loop. `ring` is `None` for DAGs
-/// that are not DAG-Fluid, which makes this a no-op.
+/// Publish the planned release of job `job` (0 for the first) from a source
+/// node's loop to the DAG's ring, and record it in the timeline. `ring` is
+/// `None` for DAGs that are not DAG-Fluid: they are only recorded.
 ///
-/// A failure is logged and the job is not recorded: the source node has no
-/// caller to hand it to, and the job itself must still run.
-pub fn notify_job_release(ring: Option<&JobRing>, dag_id: u32, release: Instant) {
-    let Some(ring) = ring else {
-        return;
-    };
-    match ring.publish_release(release) {
-        #[cfg(feature = "perf_timeline")]
-        Ok(job) => {
-            let ns = |t: Instant| u64::try_from(t.uptime().as_nanos()).unwrap_or(u64::MAX);
-            crate::task::perf::timeline::record_dag_event(
-                crate::task::perf::timeline::DagJobEvent {
-                    kind: crate::task::perf::timeline::DAG_EV_RELEASE,
-                    dag_id,
-                    node_id: 0,
-                    job,
-                    at_ns: ns(release),
-                    observed_ns: ns(Instant::now()),
-                },
-            );
-        }
-        #[cfg(not(feature = "perf_timeline"))]
-        Ok(_) => {}
-        Err(e) => {
-            log::warn!("job_table: DAG#{dag_id} failed to record release at {release:?}: {e:?}");
-        }
+/// A failure to publish is logged: the source node has no caller to hand it
+/// to, and the job itself must still run.
+pub fn notify_job_release(ring: Option<&JobRing>, dag_id: u32, job: u64, release: Instant) {
+    if let Some(Err(e)) = ring.map(|ring| ring.publish_release(release)) {
+        log::warn!("job_table: DAG#{dag_id} failed to record release at {release:?}: {e:?}");
     }
+    #[cfg(feature = "perf_timeline")]
+    {
+        let ns = |t: Instant| u64::try_from(t.uptime().as_nanos()).unwrap_or(u64::MAX);
+        crate::task::perf::timeline::record_dag_event(crate::task::perf::timeline::DagJobEvent {
+            kind: crate::task::perf::timeline::DAG_EV_RELEASE,
+            dag_id,
+            node_id: 0,
+            job,
+            at_ns: ns(release),
+            observed_ns: ns(Instant::now()),
+        });
+    }
+    #[cfg(not(feature = "perf_timeline"))]
+    let _ = job;
 }
 
 #[cfg(test)]
